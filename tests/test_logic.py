@@ -18,9 +18,11 @@ from qwasda.conversion import (  # noqa: E402
     LETTER_SCANS,
     UKRAINIAN_OEM_LETTER_SCANS,
     autocorrect_replacement,
+    manual_phrase_suffix,
 )
 from qwasda import (  # noqa: E402
     LANG_ENGLISH,
+    LANG_RUSSIAN,
     LANG_UKRAINIAN,
     VK_RETURN,
     VK_SPACE,
@@ -35,6 +37,7 @@ from qwasda import (  # noqa: E402
     learn_valid_word,
     manual_target,
     scans_to_eng,
+    scans_to_rus,
     scans_to_ukr,
 )
 
@@ -67,6 +70,11 @@ def stok(vk=VK_SPACE, shifted=False):
 
 def test_eng_reading_is_identity():
     assert scans_to_eng(scans("hello")) == "hello"
+
+
+def test_russian_reading_maps_distinct_keys_to_russian():
+    assert scans_to_rus([(0x1F, False), (0x1B, False), (0x28, False), (0x29, False)]) == "ыъэё"
+    assert scans_to_ukr([(0x1F, False), (0x1B, False), (0x28, False), (0x29, False)]) == "іїє'"
 
 
 def test_ukr_reading_of_hello():
@@ -129,8 +137,8 @@ def test_manual_target_en_to_uk():
     assert target == LANG_UKRAINIAN
 
 
-def test_manual_target_ignores_other_layouts():
-    assert manual_target(scans("hello"), 0x0419) == (None, None)  # рос.
+def test_manual_target_russian_to_ukrainian():
+    assert manual_target(scans("ghbdsn"), LANG_RUSSIAN) == ("привіт", LANG_UKRAINIAN)
 
 
 def test_manual_target_empty_buffer():
@@ -390,8 +398,8 @@ def test_autocorrect_disabled_without_dicts(monkeypatch):
     assert _autocorrect_target(scans("ghbdsn"), LANG_ENGLISH) == (None, None)
 
 
-def test_autocorrect_ignores_other_layouts(dicts):
-    assert _autocorrect_target(scans("ghbdsn"), 0x0419) == (None, None)
+def test_autocorrect_russian_to_ukrainian(dicts):
+    assert _autocorrect_target(scans("ghbdsn"), LANG_RUSSIAN) == ("привіт", LANG_UKRAINIAN)
 
 
 # ── Однолітерні слова (я, і, з … / a, i) ──
@@ -408,6 +416,10 @@ def test_autocorrect_single_preserves_case(dicts):
     conv, target = _autocorrect_target(scans("z", caps=[True]), LANG_ENGLISH)
     assert conv == "Я"
     assert target == LANG_UKRAINIAN
+
+
+def test_autocorrect_single_shifted_quote_untouched(dicts):
+    assert _autocorrect_replacement([(0x28, True)], LANG_ENGLISH) == (None, None)
 
 
 def test_autocorrect_single_valid_en_letter_untouched(dicts):
@@ -490,6 +502,27 @@ def test_triple_tap_fires_once_then_needs_new_pair():
     assert d.on_trigger_up(1.2, WIN) is False  # 3-й — нова пара лише починається
 
 
+def test_ctrl_then_shift_is_not_a_double_tap():
+    from qwasda.win32 import VK_LCONTROL, VK_LSHIFT
+
+    d = DoubleTapDetector(frozenset({VK_LCONTROL, VK_LSHIFT}))
+    d.on_trigger_down(VK_LCONTROL)
+    assert d.on_trigger_up(1.0, WIN, VK_LCONTROL) is False
+    d.on_trigger_down(VK_LSHIFT)
+    assert d.on_trigger_up(1.1, WIN, VK_LSHIFT) is False
+
+
+def test_ctrl_and_shift_each_double_tap_independently():
+    from qwasda.win32 import VK_LCONTROL, VK_LSHIFT
+
+    for vk in (VK_LCONTROL, VK_LSHIFT):
+        d = DoubleTapDetector(frozenset({VK_LCONTROL, VK_LSHIFT}))
+        d.on_trigger_down(vk)
+        assert d.on_trigger_up(1.0, WIN, vk) is False
+        d.on_trigger_down(vk)
+        assert d.on_trigger_up(1.1, WIN, vk) is True
+
+
 # ───────────────────────── Конфіг (персистентність) ───────────────────────
 
 
@@ -504,15 +537,18 @@ def cfg_path(tmp_path, monkeypatch):
 def test_config_round_trip(cfg_path, monkeypatch):
     monkeypatch.setattr(qwasda, "enabled", False)
     monkeypatch.setattr(qwasda, "auto_correct_enabled", False)
+    monkeypatch.setattr(qwasda, "ru_to_uk_enabled", False)
     monkeypatch.setattr(qwasda, "MIN_EN_TO_UK", 5)
     qwasda.save_config()
     # повертаємо «дефолти», тоді читаємо з файлу
     monkeypatch.setattr(qwasda, "enabled", True)
     monkeypatch.setattr(qwasda, "auto_correct_enabled", True)
+    monkeypatch.setattr(qwasda, "ru_to_uk_enabled", True)
     monkeypatch.setattr(qwasda, "MIN_EN_TO_UK", 2)
     qwasda.load_config()
     assert qwasda.enabled is False
     assert qwasda.auto_correct_enabled is False
+    assert qwasda.ru_to_uk_enabled is False
     assert qwasda.MIN_EN_TO_UK == 5
 
 
@@ -586,8 +622,51 @@ def test_convert_phrase_no_words_returns_none():
     assert convert_phrase([], LANG_ENGLISH) == (None, 0, None)
 
 
-def test_convert_phrase_ignores_other_layouts():
-    assert convert_phrase([wtok("ghbdsn")], 0x0419) == (None, 0, None)
+def test_manual_phrase_suffix_keeps_valid_prefix_and_trailing_space(dicts):
+    from qwasda.dicts import DictionaryLoader
+    from qwasda.learning import LearningManager
+
+    loader = DictionaryLoader(".")
+    loader.dict_en = frozenset({"papers", "please"})
+    loader.dict_uk = qwasda.DICT_UK
+    loader.dicts_loaded = True
+    learning = LearningManager(qwasda._get_config_manager())
+    phrase = [wtok("ghbdsn"), stok(), wtok("papers"), stok()]
+
+    suffix = manual_phrase_suffix(
+        phrase, LANG_UKRAINIAN, loader, learning, 2, 2
+    )
+
+    assert [scans_to_eng(tok[1]) if tok[0] == "w" else tok[1] for tok in suffix] == [
+        "papers",
+        VK_SPACE,
+    ]
+
+
+def test_manual_phrase_suffix_includes_confident_wrong_words(dicts):
+    from qwasda.dicts import DictionaryLoader
+    from qwasda.learning import LearningManager
+
+    loader = DictionaryLoader(".")
+    loader.dict_en = frozenset({"papers", "please"})
+    loader.dict_uk = qwasda.DICT_UK
+    loader.dicts_loaded = True
+    learning = LearningManager(qwasda._get_config_manager())
+    phrase = [wtok("papers"), stok(), wtok("please")]
+
+    suffix = manual_phrase_suffix(
+        phrase, LANG_UKRAINIAN, loader, learning, 2, 2
+    )
+
+    assert [scans_to_eng(tok[1]) if tok[0] == "w" else tok[1] for tok in suffix] == [
+        "papers",
+        VK_SPACE,
+        "please",
+    ]
+
+
+def test_convert_phrase_russian_to_ukrainian():
+    assert convert_phrase([wtok("ghbdsn")], LANG_RUSSIAN) == ([ ("text", "привіт") ], 6, LANG_UKRAINIAN)
 
 
 # ───────────────────── Пунктуація-термінатор автокорекції ──────────────────
@@ -615,12 +694,13 @@ def test_word_terminator_ignores_non_punct():
 @pytest.fixture
 def learned(monkeypatch):
     """Свіжі (порожні) множини вивчених слів для кожного тесту."""
-    fe, fu, bu, be = set(), set(), set(), set()
+    fe, fu, bu, be, br = set(), set(), set(), set(), set()
     monkeypatch.setattr(qwasda, "FORCE_EN", fe)
     monkeypatch.setattr(qwasda, "FORCE_UK", fu)
     monkeypatch.setattr(qwasda, "BLOCK_UK", bu)
     monkeypatch.setattr(qwasda, "BLOCK_EN", be)
-    return fe, fu, bu, be
+    monkeypatch.setattr(qwasda, "BLOCK_RU", br)
+    return fe, fu, bu, be, br
 
 
 def test_force_en_enables_autocorrect(dicts, learned):
@@ -718,6 +798,21 @@ def test_forget_learned_clears_all(learned, learned_path):
     qwasda.forget_learned()
     assert not qwasda.FORCE_EN
     assert not qwasda.BLOCK_UK
+
+
+def test_learning_manager_lists_and_removes_one_entry(learned, learned_path):
+    from qwasda.learning import LearningManager
+
+    qwasda.FORCE_EN.add("qwert")
+    qwasda.BLOCK_RU.add("ыъэё")
+    manager = LearningManager(qwasda._get_config_manager())
+
+    assert ("force_en", "qwert") in manager.entries()
+    assert ("block_ru", "ыъэё") in manager.entries()
+    assert manager.remove_word("force_en", "QWERT") is True
+    assert "qwert" not in qwasda.FORCE_EN
+    assert manager.remove_word("force_en", "missing") is False
+    assert "qwert" not in learned_path.read_text(encoding="utf-8")
 
 
 # ──────────────────────── Редагування: CaretGuard ─────────────────────────

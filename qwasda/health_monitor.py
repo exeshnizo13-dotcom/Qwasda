@@ -24,6 +24,8 @@ from typing import Any
 
 import psutil
 
+from .win32 import get_last_input_tick
+
 
 class HealthStatus(Enum):
     """Health status levels."""
@@ -428,34 +430,132 @@ class DictionaryHealthCheck(HealthCheck):
 class HookHealthCheck(HealthCheck):
     """Check keyboard/mouse hooks are active."""
 
-    def __init__(self, kb_hook: Any, mouse_hook: Any, interval: float = 10.0):
+    def __init__(
+        self,
+        kb_hook: Any,
+        mouse_hook: Any,
+        interval: float = 2.0,
+        on_stale: Callable[[], None] | None = None,
+        on_healthy: Callable[[], None] | None = None,
+    ):
         super().__init__("hooks", interval)
         self.kb_hook = kb_hook
         self.mouse_hook = mouse_hook
+        self.on_stale = on_stale
+        self.on_healthy = on_healthy
+        self._last_system_tick: int | None = None
+        self._last_hook_ticks: tuple[int | None, int | None] | None = None
+        self._stale_samples = 0
+        self._stale_notified = False
+        self._stale_window_started: float | None = None
 
     def check(self) -> ComponentHealth:
         # Handle case where hooks aren't fully initialized yet
         kb_ok = False
         mouse_ok = False
+        metadata: dict[str, Any] = {}
 
         if self.kb_hook is not None:
             try:
                 kb_ok = self.kb_hook.is_installed()
+                snapshot = getattr(self.kb_hook, "health_snapshot", None)
+                if callable(snapshot):
+                    metadata["keyboard"] = snapshot()
             except AttributeError:
                 kb_ok = False
 
         if self.mouse_hook is not None:
             try:
                 mouse_ok = self.mouse_hook.is_installed()
+                snapshot = getattr(self.mouse_hook, "health_snapshot", None)
+                if callable(snapshot):
+                    metadata["mouse"] = snapshot()
             except AttributeError:
                 mouse_ok = False
 
+        # A hook handle can remain non-null after Windows silently removes a
+        # low-level hook.  Compare independent session input telemetry with
+        # callback timestamps.  Games and thermal throttling can delay hook
+        # delivery, so require three distinct input advances in a ten-second
+        # window before attempting recovery.
+        if "keyboard" in metadata and "mouse" in metadata:
+            system_tick = get_last_input_tick()
+            kb_snapshot = metadata["keyboard"]
+            mouse_snapshot = metadata["mouse"]
+            hook_ticks = (
+                kb_snapshot.get("last_event_tick"),
+                mouse_snapshot.get("last_event_tick"),
+            )
+            # Do not call an idle hook stale before it has observed its first
+            # real callback after installation.  A newly installed low-level
+            # hook legitimately has a null event timestamp while the other
+            # input device may already be active.
+            callbacks_seen = (
+                bool(kb_snapshot.get("callback_seen", True)),
+                bool(mouse_snapshot.get("callback_seen", True)),
+            )
+            generations = (
+                kb_snapshot.get("generation"),
+                mouse_snapshot.get("generation"),
+            )
+            hook_changed = self._last_hook_ticks is not None and hook_ticks != self._last_hook_ticks
+            system_changed = self._last_system_tick is not None and system_tick != self._last_system_tick
+            if hook_changed:
+                self._stale_samples = 0
+                self._stale_notified = False
+                self._stale_window_started = None
+                if self.on_healthy and hook_changed:
+                    self.on_healthy()
+            elif system_changed and system_tick is not None and all(callbacks_seen):
+                now = time.monotonic()
+                if self._stale_window_started is None or now - self._stale_window_started > 10.0:
+                    self._stale_window_started = now
+                    self._stale_samples = 0
+                self._stale_samples += 1
+            if self._stale_samples >= 3:
+                metadata["liveness"] = "stale"
+                if not self._stale_notified and self.on_stale:
+                    self._stale_notified = True
+                    logging.getLogger("qwasda.health").warning(
+                        "Hook liveness incident detected",
+                        extra={
+                            "system_tick": system_tick,
+                            "hook_ticks": hook_ticks,
+                            "generations": generations,
+                            "keyboard_callbacks": kb_snapshot.get("callback_count"),
+                            "mouse_callbacks": mouse_snapshot.get("callback_count"),
+                            "keyboard_registered": kb_snapshot.get("registered"),
+                            "mouse_registered": mouse_snapshot.get("registered"),
+                            "stale_samples": self._stale_samples,
+                            "window_seconds": round(
+                                time.monotonic() - (self._stale_window_started or time.monotonic()), 1
+                            ),
+                        },
+                    )
+                    self.on_stale()
+                liveness_status = HealthStatus.UNHEALTHY
+            else:
+                liveness_status = HealthStatus.HEALTHY
+            self._last_system_tick = system_tick
+            self._last_hook_ticks = hook_ticks
+        else:
+            liveness_status = HealthStatus.HEALTHY
+
+        if liveness_status is HealthStatus.UNHEALTHY:
+            return ComponentHealth(
+                name=self.name,
+                status=HealthStatus.UNHEALTHY,
+                last_check=time.time(),
+                message="Hook callbacks stopped while session input continued",
+                metadata=metadata,
+            )
         if kb_ok and mouse_ok:
             return ComponentHealth(
                 name=self.name,
                 status=HealthStatus.HEALTHY,
                 last_check=time.time(),
                 message="Keyboard and mouse hooks active",
+                metadata=metadata,
             )
         elif kb_ok or mouse_ok:
             return ComponentHealth(
@@ -463,6 +563,7 @@ class HookHealthCheck(HealthCheck):
                 status=HealthStatus.DEGRADED,
                 last_check=time.time(),
                 message=f"Partial hooks: KB={kb_ok}, Mouse={mouse_ok}",
+                metadata=metadata,
             )
         else:
             return ComponentHealth(
@@ -470,6 +571,7 @@ class HookHealthCheck(HealthCheck):
                 status=HealthStatus.DEGRADED,  # Not unhealthy yet - might be initializing
                 last_check=time.time(),
                 message="Hooks not installed yet",
+                metadata=metadata,
             )
 
 

@@ -113,6 +113,14 @@ _SHIFTED_ENG_AT_POS = {
     0x2B: "|",
 }
 
+SCAN_RUS = {
+    0x29: "ё", 0x10: "й", 0x11: "ц", 0x12: "у", 0x13: "к", 0x14: "е",
+    0x15: "н", 0x16: "г", 0x17: "ш", 0x18: "щ", 0x19: "з", 0x1A: "х", 0x1B: "ъ",
+    0x1E: "ф", 0x1F: "ы", 0x20: "в", 0x21: "а", 0x22: "п", 0x23: "р", 0x24: "о",
+    0x25: "л", 0x26: "д", 0x27: "ж", 0x28: "э", 0x2C: "я", 0x2D: "ч", 0x2E: "с",
+    0x2F: "м", 0x30: "и", 0x31: "т", 0x32: "ь", 0x33: "б", 0x34: "ю",
+}
+
 # Valid single-letter words for auto-correction
 UK_SINGLE_WORDS = frozenset("аійоуязєбжв")  # а і й о у я з є б ж в
 EN_SINGLE_WORDS = frozenset("ai")  # a, i
@@ -205,6 +213,10 @@ def scans_to_ukr(scans: list[Scan]) -> str:
     return _read_scans(scans, SCAN_UKR)
 
 
+def scans_to_rus(scans: list[Scan]) -> str:
+    return _read_scans(scans, SCAN_RUS)
+
+
 def scans_to_eng(scans: list[Scan]) -> str:
     return _read_english_scans(scans)
 
@@ -243,9 +255,9 @@ def manual_target(scans: list[Scan], layout: int) -> tuple[str | None, int | Non
     Manual switch target: read same keys in OTHER layout.
     Returns (converted_text, target_layout) or (None, None).
     """
-    from .win32 import LANG_ENGLISH, LANG_UKRAINIAN
+    from .win32 import LANG_ENGLISH, LANG_RUSSIAN, LANG_UKRAINIAN
 
-    if not scans or layout not in (LANG_UKRAINIAN, LANG_ENGLISH):
+    if not scans or layout not in (LANG_UKRAINIAN, LANG_ENGLISH, LANG_RUSSIAN):
         return None, None
 
     if layout == LANG_UKRAINIAN:
@@ -260,24 +272,46 @@ def autocorrect_target(
     learning: LearningManager,
     min_autocorrect_len: int,
     min_en_to_uk: int,
+    ru_to_uk_enabled: bool = True,
 ) -> tuple[str | None, int | None]:
     """
     Auto-correction target based on dictionaries.
     Returns (converted_text, target_layout) or (None, None).
     """
-    from .win32 import LANG_ENGLISH, LANG_UKRAINIAN
+    from .win32 import LANG_ENGLISH, LANG_RUSSIAN, LANG_UKRAINIAN
 
     if not dict_loader.dicts_loaded or not scans:
         return None, None
-    if layout not in (LANG_UKRAINIAN, LANG_ENGLISH):
+    if layout not in (LANG_UKRAINIAN, LANG_ENGLISH, LANG_RUSSIAN):
         return None, None
 
     ukr = scans_to_ukr(scans)
     eng = scans_to_eng(scans)
     ukr_l, eng_l = ukr.lower(), eng.lower()
 
+    if layout == LANG_RUSSIAN:
+        if not ru_to_uk_enabled:
+            return None, None
+        if len(scans) == 1:
+            if ukr_l in learning.block_ru:
+                return None, None
+            if ukr_l in UK_SINGLE_WORDS or ukr_l in learning.force_uk:
+                return ukr, LANG_UKRAINIAN
+            return None, None
+        if len(scans) < min_autocorrect_len or ukr_l in learning.block_ru:
+            return None, None
+        if ukr_l in learning.force_uk or dict_loader.contains_uk(ukr_l):
+            return ukr, LANG_UKRAINIAN
+        return None, None
+
     # Single-letter words: only correct if valid in target layout
     if len(scans) == 1:
+        # Shifted OEM keys are punctuation in English (for example ``"``),
+        # even though the same physical key can be a Ukrainian letter (``Є``).
+        # Treating that punctuation as a one-letter word corrupts search queries
+        # when Enter terminates the input.
+        if layout == LANG_ENGLISH and scans[0][1] and not eng.isalpha():
+            return None, None
         if layout == LANG_UKRAINIAN:
             if ukr_l in learning.block_uk or ukr_l in UK_SINGLE_WORDS:
                 return None, None
@@ -322,6 +356,7 @@ def autocorrect_replacement(
     learning: LearningManager,
     min_autocorrect_len: int,
     min_en_to_uk: int,
+    ru_to_uk_enabled: bool = True,
 ) -> tuple[str | None, int | None]:
     """
     Return replacement text for an auto-correction at a word boundary.
@@ -334,7 +369,7 @@ def autocorrect_replacement(
     from .win32 import LANG_ENGLISH, LANG_UKRAINIAN
 
     converted, target = autocorrect_target(
-        scans, layout, dict_loader, learning, min_autocorrect_len, min_en_to_uk
+        scans, layout, dict_loader, learning, min_autocorrect_len, min_en_to_uk, ru_to_uk_enabled
     )
     if converted is not None:
         return converted, target
@@ -352,7 +387,7 @@ def autocorrect_replacement(
         if not word_scans:
             return
         text, word_target = autocorrect_target(
-            word_scans, layout, dict_loader, learning, min_autocorrect_len, min_en_to_uk
+            word_scans, layout, dict_loader, learning, min_autocorrect_len, min_en_to_uk, ru_to_uk_enabled
         )
         if text is not None and word_target == LANG_UKRAINIAN:
             parts.append(text)
@@ -383,9 +418,9 @@ def convert_phrase(
     Returns (segments, strip_len, target_layout) or (None, 0, None).
     segments: list of ("text", str) or ("sep", (vk, shifted))
     """
-    from .win32 import LANG_ENGLISH, LANG_UKRAINIAN
+    from .win32 import LANG_ENGLISH, LANG_RUSSIAN, LANG_UKRAINIAN
 
-    if not phrase or layout not in (LANG_UKRAINIAN, LANG_ENGLISH):
+    if not phrase or layout not in (LANG_UKRAINIAN, LANG_ENGLISH, LANG_RUSSIAN):
         return None, 0, None
 
     to_eng = layout == LANG_UKRAINIAN
@@ -411,6 +446,77 @@ def convert_phrase(
         return None, 0, None
 
     return segments, strip_len, target
+
+
+def manual_phrase_suffix(
+    phrase: list[PhraseToken],
+    layout: int,
+    dict_loader: DictionaryLoader,
+    learning: LearningManager,
+    min_autocorrect_len: int,
+    min_en_to_uk: int,
+    ru_to_uk_enabled: bool = True,
+) -> list[PhraseToken]:
+    """Select the latest manually-convertible word run.
+
+    The final word is always included. Earlier words join only when the
+    normal dictionary-based autocorrection confidently identifies them as
+    belonging to the opposite layout. Spaces may connect a run; punctuation,
+    tabs and ambiguous/unknown words form hard boundaries.
+    """
+    from .win32 import LANG_ENGLISH, LANG_RUSSIAN, LANG_UKRAINIAN
+
+    if not phrase or layout not in (LANG_UKRAINIAN, LANG_ENGLISH, LANG_RUSSIAN):
+        return []
+
+    word_indexes = [
+        i for i, tok in enumerate(phrase) if tok[0] == "w" and bool(tok[1])
+    ]
+    if not word_indexes:
+        return []
+
+    start = word_indexes[-1]
+    target = LANG_ENGLISH if layout == LANG_UKRAINIAN else LANG_UKRAINIAN
+    for pos in range(len(word_indexes) - 1, 0, -1):
+        current = word_indexes[pos]
+        previous = word_indexes[pos - 1]
+        if current != previous + 2:
+            break
+        separator = phrase[previous + 1][1]
+        separator_vk = separator[0] if isinstance(separator, tuple) else separator
+        if separator_vk != 0x20:
+            break
+        converted, converted_target = autocorrect_target(
+            phrase[previous][1],
+            layout,
+            dict_loader,
+            learning,
+            min_autocorrect_len,
+            min_en_to_uk,
+            ru_to_uk_enabled,
+        )
+        if converted is None or converted_target != target:
+            break
+        start = previous
+
+    end = word_indexes[-1] + 1
+    while end < len(phrase):
+        tok = phrase[end]
+        if tok[0] != "s":
+            break
+        value = tok[1]
+        separator_vk = value[0] if isinstance(value, tuple) else value
+        if separator_vk != 0x20:
+            break
+        end += 1
+
+    selected: list[PhraseToken] = []
+    for tok in phrase[start:end]:
+        if tok[0] == "w":
+            selected.append(("w", list(tok[1])))
+        else:
+            selected.append(("s", tok[1]))
+    return selected
 
 
 def is_word_terminator(vk: int, shifted: bool) -> bool:

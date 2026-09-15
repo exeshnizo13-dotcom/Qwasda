@@ -38,8 +38,25 @@ def get_command() -> str | None:
         return None
 
 
+def _command_target(command: str) -> Path | None:
+    """Extract the executable/script path from a Run command."""
+    value = command.strip()
+    if not value:
+        return None
+    if value.startswith('"'):
+        end = value.find('"', 1)
+        if end <= 1:
+            return None
+        return Path(value[1:end])
+    return Path(value.split(maxsplit=1)[0])
+
+
 def is_enabled() -> bool:
-    return get_command() is not None
+    command = get_command()
+    if command is None:
+        return False
+    target = _command_target(command)
+    return target is not None and target.is_file()
 
 
 def set_enabled(enabled: bool, command: str | None = None) -> None:
@@ -68,6 +85,29 @@ def migrate_legacy_startup() -> bool:
     set_enabled(True)
     with suppress(OSError):
         LEGACY_STARTUP.unlink()
+    return True
+
+
+def repair_stale_registration() -> bool:
+    """Repair a missing Qwasda executable while preserving user intent.
+
+    Only a stale command whose target is clearly a Qwasda executable is
+    replaced.  Missing or valid commands for other applications are left
+    untouched, and no registration is created when startup was disabled.
+    """
+    command = get_command()
+    if command is None:
+        return False
+    target = _command_target(command)
+    if target is None or target.is_file():
+        return False
+    if target.name.lower() not in {"qwasda.exe", "qwasda.py"}:
+        return False
+    replacement = current_command()
+    replacement_target = _command_target(replacement)
+    if replacement_target is None or not replacement_target.is_file():
+        return False
+    set_enabled(True, replacement)
     return True
 
 

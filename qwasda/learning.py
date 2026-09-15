@@ -6,6 +6,7 @@ Stores:
 - FORCE_UK: English-typed words that should auto-switch to Ukrainian
 - BLOCK_UK: Ukrainian words that auto-correct should NOT touch
 - BLOCK_EN: English words that auto-correct should NOT touch
+- BLOCK_RU: Russian words that auto-correct should NOT touch
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
     from .config import Config
 
 
-def _get_qwasda_sets() -> tuple[set[str], set[str], set[str], set[str]]:
+def _get_qwasda_sets() -> tuple[set[str], set[str], set[str], set[str], set[str]]:
     """Get the learned word sets from qwasda module (allows monkeypatching in tests)."""
     qwasda = sys.modules.get("qwasda")
     if qwasda:
@@ -31,9 +32,10 @@ def _get_qwasda_sets() -> tuple[set[str], set[str], set[str], set[str]]:
             cast(set[str], qwasda.FORCE_UK),
             cast(set[str], qwasda.BLOCK_UK),
             cast(set[str], qwasda.BLOCK_EN),
+            cast(set[str], qwasda.BLOCK_RU),
         )
     # Fallback to module-level sets (for non-test usage)
-    return _force_en, _force_uk, _block_uk, _block_en
+    return _force_en, _force_uk, _block_uk, _block_en, _block_ru
 
 
 # Module-level sets (used as fallback when qwasda module not available)
@@ -41,6 +43,7 @@ _force_en: set[str] = set()
 _force_uk: set[str] = set()
 _block_uk: set[str] = set()
 _block_en: set[str] = set()
+_block_ru: set[str] = set()
 
 
 def _get_force_en(_instance: object | None = None) -> set[str]:
@@ -63,11 +66,16 @@ def _get_block_en(_instance: object | None = None) -> set[str]:
     return _get_qwasda_sets()[3]
 
 
+def _get_block_ru(_instance: object | None = None) -> set[str]:
+    return _get_qwasda_sets()[4]
+
+
 # Properties for backward compatibility - these delegate to qwasda module if available
 force_en = property(_get_force_en)
 force_uk = property(_get_force_uk)
 block_uk = property(_get_block_uk)
 block_en = property(_get_block_en)
+block_ru = property(_get_block_ru)
 
 
 def _get_qwasda_force_en() -> set[str]:
@@ -119,19 +127,19 @@ def learn_block_word(word: str, layout: int) -> bool:
     Module-level function for backward compatibility.
     Returns True if set changed.
     """
-    from .win32 import LANG_UKRAINIAN
+    from .win32 import LANG_RUSSIAN, LANG_UKRAINIAN
 
     word = word.lower()
-    if layout == LANG_UKRAINIAN:
+    if layout == LANG_RUSSIAN:
+        target = _get_qwasda_sets()[4]
+    elif layout == LANG_UKRAINIAN:
         bu = _get_qwasda_block_uk()
-        if word in bu:
-            return False
-        bu.add(word)
+        target = bu
     else:
-        be = _get_qwasda_block_en()
-        if word in be:
-            return False
-        be.add(word)
+        target = _get_qwasda_block_en()
+    if word in target:
+        return False
+    target.add(word)
     _save_learned()
     return True
 
@@ -142,6 +150,7 @@ def forget_all() -> None:
     _get_qwasda_force_uk().clear()
     _get_qwasda_block_uk().clear()
     _get_qwasda_block_en().clear()
+    _get_qwasda_sets()[4].clear()
     _save_learned()
 
 
@@ -188,6 +197,9 @@ def _load_learned(config: Config) -> None:
     be = _get_qwasda_block_en()
     be.clear()
     be.update(str(v).lower() for v in data.get("block_en", []) if isinstance(v, str) and v)
+    br = _get_qwasda_sets()[4]
+    br.clear()
+    br.update(str(v).lower() for v in data.get("block_ru", []) if isinstance(v, str) and v)
 
 
 def _save_learned() -> None:
@@ -210,12 +222,14 @@ def _save_learned() -> None:
     fu = _get_qwasda_force_uk()
     bu = _get_qwasda_block_uk()
     be = _get_qwasda_block_en()
+    br = _get_qwasda_sets()[4]
 
     data = {
         "force_en": sorted(fe),
         "force_uk": sorted(fu),
         "block_uk": sorted(bu),
         "block_en": sorted(be),
+        "block_ru": sorted(br),
     }
 
     try:
@@ -255,6 +269,10 @@ class LearningManager:
     def block_en(self) -> set[str]:
         return _get_qwasda_block_en()
 
+    @property
+    def block_ru(self) -> set[str]:
+        return _get_qwasda_sets()[4]
+
     def stats(self) -> dict[str, int]:
         """Get statistics about learned words."""
         return {
@@ -262,11 +280,45 @@ class LearningManager:
             "force_uk": len(self.force_uk),
             "block_uk": len(self.block_uk),
             "block_en": len(self.block_en),
+            "block_ru": len(self.block_ru),
             "total": len(self.force_en)
             + len(self.force_uk)
             + len(self.block_uk)
-            + len(self.block_en),
+            + len(self.block_en)
+            + len(self.block_ru),
         }
+
+    def entries(self) -> list[tuple[str, str]]:
+        """Return all learned entries as ``(category, word)`` pairs."""
+        with self._lock:
+            groups = (
+                ("force_en", self.force_en),
+                ("force_uk", self.force_uk),
+                ("block_en", self.block_en),
+                ("block_uk", self.block_uk),
+                ("block_ru", self.block_ru),
+            )
+            return [(category, word) for category, words in groups for word in sorted(words)]
+
+    def remove_word(self, category: str, word: str) -> bool:
+        """Remove one learned entry and persist the change."""
+        groups = {
+            "force_en": self.force_en,
+            "force_uk": self.force_uk,
+            "block_en": self.block_en,
+            "block_uk": self.block_uk,
+            "block_ru": self.block_ru,
+        }
+        words = groups.get(category)
+        if words is None:
+            raise ValueError(f"Unknown learned-word category: {category}")
+        with self._lock:
+            normalized = word.strip().lower()
+            if normalized not in words:
+                return False
+            words.remove(normalized)
+            _save_learned()
+            return True
 
     def learn_valid_word(self, word: str, target_layout: int) -> bool:
         """
@@ -297,4 +349,5 @@ class LearningManager:
                 "force_uk": len(self.force_uk),
                 "block_uk": len(self.block_uk),
                 "block_en": len(self.block_en),
+                "block_ru": len(self.block_ru),
             }

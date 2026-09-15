@@ -36,6 +36,9 @@ def test_defaults_and_config_round_trip(tmp_path) -> None:
 
     assert restored.config.hotkeys == config.hotkeys
     assert parse_hotkeys({}) == default_hotkeys()
+    assert default_hotkeys()[HotkeyAction.MANUAL_CONVERSION] == HotkeyBinding(
+        "double_tap", 0x11
+    )
 
 
 def test_malformed_hotkeys_migrate_to_defaults() -> None:
@@ -93,7 +96,7 @@ def test_double_tap_key_mapping_and_display() -> None:
     bindings[HotkeyAction.MANUAL_CONVERSION] = HotkeyBinding("double_tap", VK_SHIFT)
     manager.apply(bindings)
 
-    assert manager.double_tap_vks() == frozenset({VK_SHIFT, 0xA0, 0xA1})
+    assert manager.double_tap_vks() == frozenset({0x10, 0xA0, 0xA1, 0x11, 0xA2, 0xA3})
     assert binding_to_text(bindings[HotkeyAction.MANUAL_CONVERSION]) == "Подвійний Shift"
     assert serialize_hotkeys(bindings)["toggle_enabled"] is None
 

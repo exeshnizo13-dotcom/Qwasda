@@ -73,7 +73,7 @@ from .logging_config import get_logger, initialize_logging, shutdown_logging
 from .settings_ui import SettingsWindow
 from .single_instance import ShutdownSignal, SingleInstance
 from .startup import migrate_legacy_startup
-from .startup import set_enabled as set_startup_enabled
+from .startup import repair_stale_registration, set_enabled as set_startup_enabled
 from .statistics import StatisticsManager
 from .tray import TrayIcon
 from .updater import UpdateChannel, UpdateManager, UpdateSnapshot
@@ -84,7 +84,11 @@ from .win32 import (
     VK_CAPITAL,
     VK_SHIFT,
     WM_HOTKEY,
+    WM_APP_REARM_HOOKS,
     WM_QUIT,
+    PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND,
+    SuspendResumeRegistration,
     WORD_BREAK_VKS,
     any_modifier_down,
     get_foreground_layout,
@@ -116,6 +120,7 @@ class QwasdaEngine:
 
         # State
         self._running = False
+        self._shutdown_reason: str | None = None
         self._enabled = threading.Event()
         self._enabled.set()  # Start enabled
 
@@ -148,6 +153,10 @@ class QwasdaEngine:
         self._last_hwnd: int | None = None
         self._health_monitor: HealthMonitor | None = None
         self._cleanup_done = False
+        self._hook_hinst: int | None = None
+        self._power_registration: SuspendResumeRegistration | None = None
+        self._rearm_lock = threading.Lock()
+        self._rearm_posted = threading.Event()
 
         # Callbacks for tray
         self._tray_callbacks = {
@@ -231,8 +240,16 @@ class QwasdaEngine:
             return 0
 
         migrate_legacy_startup()
+        if repair_stale_registration():
+            logger.info("Repaired stale startup registration", extra={"command": sys.executable})
         self.shutdown_signal.create()
         self._message_thread_id = kernel32.GetCurrentThreadId()
+        try:
+            self._power_registration = SuspendResumeRegistration(self._on_power_event)
+            logger.info("Suspend/resume notifications registered")
+        except Exception:
+            self._power_registration = None
+            logger.exception("Failed to register suspend/resume notifications")
         self._shutdown_thread = threading.Thread(
             target=self._wait_for_shutdown, name="qwasda-shutdown", daemon=True
         )
@@ -267,6 +284,12 @@ class QwasdaEngine:
         # Apply config to engine state
         self._enabled.set() if self.config.enabled else self._enabled.clear()
 
+        # Auto-correction must be ready before the keyboard hook can accept
+        # input.  Previously the hook was installed first and dictionaries
+        # were opened afterwards in a background thread, so the first word
+        # typed after startup was silently checked against empty dictionaries.
+        self._prepare_dictionaries(logger)
+
         # Initialize worker
         self.worker = CorrectionWorker(
             dict_loader=self.dict_loader,
@@ -278,6 +301,7 @@ class QwasdaEngine:
 
         # Initialize hooks
         hinst = ctypes.pythonapi._handle
+        self._hook_hinst = hinst
         self.kb_hook = KeyboardHook(
             worker=self.worker,
             phrase_buffer=self.phrase_buffer,
@@ -304,7 +328,9 @@ class QwasdaEngine:
         self.settings = SettingsWindow(
             config=self.config,
             dict_loader=self.dict_loader,
+            learning=self.learning,
             on_dictionaries_changed=self._on_custom_dictionaries_changed,
+            on_ru_to_uk_enabled=self._apply_ru_to_uk_enabled,
             on_hotkeys_changed=self._apply_hotkeys,
             statistics=self.statistics,
             on_statistics_enabled=self._apply_statistics_enabled,
@@ -332,14 +358,12 @@ class QwasdaEngine:
             on_check_updates=self._check_updates,
         )
         self.tray.run()
-        # A cache hit is cheap; a cache miss is built in a low-priority
-        # background thread while the tray and hooks remain responsive.
-        self.dict_loader.load_cached_or_async()
         if self.updater and self.config.update_checks_enabled:
             self.updater.check(automatic=True)
 
         # Initialize health monitoring once, after all components are ready.
         self._health_monitor = initialize_health_monitoring(
+            check_interval=2.0,
             watchdog_callback=self._watchdog_triggered
         )
 
@@ -352,7 +376,14 @@ class QwasdaEngine:
         )
 
         self._health_monitor.register_check(DictionaryHealthCheck(self.dict_loader))
-        self._health_monitor.register_check(HookHealthCheck(self.kb_hook, self.mouse_hook))
+        self._health_monitor.register_check(
+            HookHealthCheck(
+                self.kb_hook,
+                self.mouse_hook,
+                on_stale=self._request_hook_rearm,
+                on_healthy=self._on_hooks_healthy,
+            )
+        )
         self._health_monitor.register_check(WorkerHealthCheck(self.worker))
         self._health_monitor.register_check(TrayHealthCheck(self.tray))
 
@@ -367,12 +398,16 @@ class QwasdaEngine:
         # Message loop
         self._running = True
         msg = ctypes.wintypes.MSG()
+        message_result: int | None = None
         while self._running:
-            ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
-            if ret <= 0:
+            message_result = int(user32.GetMessageW(ctypes.byref(msg), None, 0, 0))
+            if message_result <= 0:
                 break
             if msg.message == WM_HOTKEY:
                 self._handle_hotkey(int(msg.wParam))
+                continue
+            if msg.message == WM_APP_REARM_HOOKS:
+                self._rearm_hooks("liveness" if int(msg.wParam) == 0 else "resume")
                 continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
@@ -381,7 +416,31 @@ class QwasdaEngine:
             if self._health_monitor:
                 self._health_monitor.heartbeat()
 
+        if message_result == -1:
+            logger.error(
+                "Win32 message loop failed",
+                extra={"reason": self._shutdown_reason or "message-loop-error"},
+            )
+        else:
+            logger.info(
+                "Win32 message loop exited",
+                extra={
+                    "reason": self._shutdown_reason or "unexpected-message-loop-exit",
+                    "result": message_result,
+                },
+            )
+
         return 0
+
+    def _prepare_dictionaries(self, logger: logging.Logger) -> bool:
+        """Finish dictionary initialization before keyboard hooks are installed."""
+        dictionaries_ready = self.dict_loader.load_cached_or_async()
+        if not dictionaries_ready:
+            self.dict_loader.wait_loaded()
+        loaded = self.dict_loader.dicts_loaded
+        if not loaded:
+            logger.error("Dictionaries unavailable; automatic correction is disabled")
+        return loaded
 
     def _watchdog_triggered(self) -> None:
         """Called when watchdog detects a hang."""
@@ -399,6 +458,87 @@ class QwasdaEngine:
         import faulthandler
 
         faulthandler.dump_traceback()
+
+    def _on_power_event(self, event_type: int) -> None:
+        """Forward resume notifications to the thread that owns the hooks."""
+        if event_type not in (PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND):
+            return
+        if not hasattr(self, "_rearm_posted"):
+            self._rearm_posted = threading.Event()
+        thread_id = self._message_thread_id
+        if thread_id is not None and not self._rearm_posted.is_set():
+            self._rearm_posted.set()
+            if not user32.PostThreadMessageW(thread_id, WM_APP_REARM_HOOKS, event_type, 0):
+                self._rearm_posted.clear()
+
+    def _request_hook_rearm(self) -> None:
+        """Ask the owning message thread to rearm a stale hook pair."""
+        if not hasattr(self, "_rearm_posted"):
+            self._rearm_posted = threading.Event()
+        thread_id = self._message_thread_id
+        if thread_id is not None and not self._rearm_posted.is_set():
+            self._rearm_posted.set()
+            if not user32.PostThreadMessageW(thread_id, WM_APP_REARM_HOOKS, 0, 0):
+                self._rearm_posted.clear()
+
+    def _on_hooks_healthy(self) -> None:
+        """HookHealthCheck callback after a real hook callback resumes."""
+
+    def _rearm_hooks(self, reason: str = "resume") -> bool:
+        """Reinstall both global hooks on their owning message-loop thread."""
+        if not hasattr(self, "_rearm_posted"):
+            self._rearm_posted = threading.Event()
+        with self._rearm_lock:
+            if self.kb_hook is None or self.mouse_hook is None or self._hook_hinst is None:
+                self._rearm_posted.clear()
+                return False
+            logger = logging.getLogger("qwasda.engine")
+            self.worker.increment_seq() if self.worker else None
+            self.phrase_buffer.clear()
+            self.typed_scans.clear()
+            self.caret_guard.on_focus_change()
+            if self.worker:
+                self.worker.clear_pending()
+                self.worker.clear_autocorrect_undo()
+            self.kb_hook.reset_runtime_state()
+            self.mouse_hook.uninstall()
+            self.kb_hook.uninstall()
+            attempts: list[dict[str, object]] = []
+            for attempt in range(1, 4):
+                kb_ok = self.kb_hook.install(self._hook_hinst)
+                mouse_ok = kb_ok and self.mouse_hook.install(self._hook_hinst)
+                attempts.append(
+                    {
+                        "attempt": attempt,
+                        "keyboard": kb_ok,
+                        "mouse": mouse_ok,
+                        "keyboard_error": getattr(self.kb_hook, "_install_last_error", None),
+                        "mouse_error": getattr(self.mouse_hook, "_install_last_error", None),
+                    }
+                )
+                if kb_ok and mouse_ok:
+                    logger.info(
+                        "Hooks rearmed",
+                        extra={
+                            "reason": reason,
+                            "attempt": attempt,
+                            "generation": self.kb_hook._install_generation,
+                            "attempts": attempts,
+                        },
+                    )
+                    self._rearm_posted.clear()
+                    return True
+                self.mouse_hook.uninstall()
+                self.kb_hook.uninstall()
+                time.sleep(0.05 * attempt)
+            logger.error(
+                "Failed to rearm hooks",
+                extra={"reason": reason, "attempts": attempts},
+            )
+            if self.tray:
+                self.tray.notify("Qwasda не змогла відновити input hooks", "Qwasda")
+            self._rearm_posted.clear()
+            return False
 
     def _on_dictionaries_loaded(self, loaded: bool) -> None:
         """React to dictionary loading finishing in the background."""
@@ -432,6 +572,7 @@ class QwasdaEngine:
             ("tray", lambda: self.tray.stop() if self.tray else None),
             ("settings", self._stop_settings),
             ("updater", lambda: self.updater.stop() if self.updater else None),
+            ("power notifications", lambda: self._power_registration.close() if self._power_registration else None),
             ("hotkeys", self._close_hotkeys),
             ("mouse hook", lambda: self.mouse_hook.uninstall() if self.mouse_hook else None),
             ("keyboard hook", lambda: self.kb_hook.uninstall() if self.kb_hook else None),
@@ -461,10 +602,12 @@ class QwasdaEngine:
 
     def _wait_for_shutdown(self) -> None:
         if self.shutdown_signal.wait():
-            self._post_quit()
+            self._post_quit("external --shutdown")
 
-    def _post_quit(self) -> None:
+    def _post_quit(self, reason: str = "requested") -> None:
         """Stop the main Win32 message loop from any callback thread."""
+        if getattr(self, "_shutdown_reason", None) is None:
+            self._shutdown_reason = reason
         self._running = False
         thread_id = self._message_thread_id
         if thread_id is not None:
@@ -493,7 +636,7 @@ class QwasdaEngine:
             self.tray.update_menu()
 
     def _signal_handler(self, signum: int, frame: object) -> None:
-        self._post_quit()
+        self._post_quit(f"signal:{signum}")
 
     # =========================================================================
     # Layout Management
@@ -530,7 +673,7 @@ class QwasdaEngine:
 
         # Trigger key (Ctrl) down
         if self.double_tap.is_trigger(vk):
-            self.double_tap.on_trigger_down()
+            self.double_tap.on_trigger_down(vk)
             return
 
         # Any other key dirties tap
@@ -638,7 +781,7 @@ class QwasdaEngine:
         assert self.worker is not None
         if (
             self.double_tap.is_trigger(vk)
-            and self.double_tap.on_trigger_up(time.time(), self.config.double_tap_window)
+            and self.double_tap.on_trigger_up(time.time(), self.config.double_tap_window, vk)
             and self._enabled.is_set()
         ):
             self.worker.enqueue(
@@ -704,6 +847,7 @@ class QwasdaEngine:
             + len(self.learning.force_uk)
             + len(self.learning.block_uk)
             + len(self.learning.block_en)
+            + len(self.learning.block_ru)
         )
         if total == 0:
             return
@@ -755,6 +899,12 @@ class QwasdaEngine:
             self.tray.update_menu()
         return None
 
+    def _apply_ru_to_uk_enabled(self, enabled: bool) -> str | None:
+        self.config.ru_to_uk_enabled = bool(enabled)
+        if self.config_manager:
+            self.config_manager.save_config()
+        return None
+
     def _apply_updates_enabled(self, enabled: bool) -> str | None:
         if self.updater:
             self.updater.enabled = enabled
@@ -778,7 +928,7 @@ class QwasdaEngine:
             message = self.updater.start_apply(Path(sys.executable))
         except Exception as exc:
             return str(exc)
-        self._request_exit()
+        self._request_exit("updater")
         return message
 
     @staticmethod
@@ -832,8 +982,8 @@ class QwasdaEngine:
         if self.tray:
             self.tray.update_menu()
 
-    def _request_exit(self) -> None:
-        self._post_quit()
+    def _request_exit(self, reason: str = "tray exit") -> None:
+        self._post_quit(reason)
         if self.tray:
             self.tray.stop()
 

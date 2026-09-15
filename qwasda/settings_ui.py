@@ -37,6 +37,7 @@ from .win32 import (
 if TYPE_CHECKING:
     from .config import Config
     from .dicts import DictionaryLoader
+    from .learning import LearningManager
 
 
 class SettingsWindow:
@@ -46,7 +47,9 @@ class SettingsWindow:
         self,
         config: Config,
         dict_loader: DictionaryLoader,
+        learning: LearningManager,
         on_dictionaries_changed: Callable[[], None],
+        on_ru_to_uk_enabled: Callable[[bool], str | None],
         on_hotkeys_changed: Callable[[HotkeyBindings], str | None],
         statistics: StatisticsManager,
         on_statistics_enabled: Callable[[bool], str | None],
@@ -58,7 +61,9 @@ class SettingsWindow:
     ):
         self.config = config
         self.dict_loader = dict_loader
+        self.learning = learning
         self.on_dictionaries_changed = on_dictionaries_changed
+        self.on_ru_to_uk_enabled = on_ru_to_uk_enabled
         self.on_hotkeys_changed = on_hotkeys_changed
         self.statistics = statistics
         self.on_statistics_enabled = on_statistics_enabled
@@ -105,6 +110,110 @@ class SettingsWindow:
         notebook.pack(fill="both", expand=True, padx=10, pady=10)
         dictionaries_tab = ttk.Frame(notebook)
         notebook.add(dictionaries_tab, text="Словники")
+
+        languages_tab = ttk.Frame(notebook)
+        notebook.add(languages_tab, text="Мови")
+        ru_to_uk_enabled = tk.BooleanVar(value=self.config.ru_to_uk_enabled)
+
+        def apply_ru_to_uk_enabled() -> None:
+            error = self.on_ru_to_uk_enabled(bool(ru_to_uk_enabled.get()))
+            if error:
+                ru_to_uk_enabled.set(self.config.ru_to_uk_enabled)
+                messagebox.showerror("Не вдалося змінити налаштування", error, parent=root)
+
+        ttk.Checkbutton(
+            languages_tab,
+            text="Автоматично виправляти російську розкладку на українську",
+            variable=ru_to_uk_enabled,
+            command=apply_ru_to_uk_enabled,
+        ).pack(anchor="w", padx=12, pady=(18, 8))
+        ttk.Label(
+            languages_tab,
+            text="Ручна конвертація подвійним натисканням модифікатора працює незалежно від цієї опції.",
+            wraplength=620,
+            justify="left",
+        ).pack(anchor="w", padx=12, pady=4)
+
+        learning_tab = ttk.Frame(notebook)
+        notebook.add(learning_tab, text="Вивчене")
+        learning_toolbar = ttk.Frame(learning_tab)
+        learning_toolbar.pack(fill="x", pady=(0, 8))
+        ttk.Label(learning_toolbar, text="Пошук:").pack(side="left")
+        learning_filter = tk.StringVar()
+        ttk.Entry(learning_toolbar, textvariable=learning_filter).pack(
+            side="left", fill="x", expand=True, padx=(6, 0)
+        )
+        learned_tree = ttk.Treeview(
+            learning_tab,
+            columns=("category", "word"),
+            show="headings",
+            selectmode="browse",
+        )
+        learned_tree.heading("category", text="Правило")
+        learned_tree.heading("word", text="Слово")
+        learned_tree.column("category", width=180, anchor="w")
+        learned_tree.column("word", width=440, anchor="w")
+        learned_tree.pack(fill="both", expand=True)
+
+        category_names = {
+            "force_en": "Завжди → EN",
+            "force_uk": "Завжди → UK",
+            "block_en": "Не чіпати EN",
+            "block_uk": "Не чіпати UK",
+            "block_ru": "Не чіпати RU",
+        }
+
+        def refresh_learned(*_args: object) -> None:
+            query = learning_filter.get().strip().lower()
+            for item in learned_tree.get_children():
+                learned_tree.delete(item)
+            for category, word in self.learning.entries():
+                if query and query not in word.lower():
+                    continue
+                learned_tree.insert(
+                    "", "end", values=(category_names.get(category, category), word),
+                    tags=(category,)
+                )
+
+        def remove_selected_learned() -> None:
+            selection = learned_tree.selection()
+            if not selection:
+                return
+            values = learned_tree.item(selection[0], "values")
+            if len(values) != 2:
+                return
+            category_label, word = str(values[0]), str(values[1])
+            category = next(
+                (key for key, label in category_names.items() if label == category_label),
+                None,
+            )
+            if category is None:
+                return
+            if self.learning.remove_word(category, word):
+                refresh_learned()
+
+        def forget_all_learned() -> None:
+            if not self.learning.stats()["total"]:
+                return
+            if not messagebox.askyesno(
+                "Очистити вивчене",
+                "Видалити всі вивчені слова та винятки?",
+                parent=root,
+            ):
+                return
+            self.learning.forget_all()
+            refresh_learned()
+
+        learning_filter.trace_add("write", refresh_learned)
+        learned_actions = ttk.Frame(learning_tab)
+        learned_actions.pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            learned_actions, text="Видалити вибране", command=remove_selected_learned
+        ).pack(side="left")
+        ttk.Button(
+            learned_actions, text="Очистити все", command=forget_all_learned
+        ).pack(side="left", padx=(8, 0))
+        refresh_learned()
 
         toolbar = ttk.Frame(dictionaries_tab)
         toolbar.pack(fill="x", pady=(0, 8))
@@ -518,6 +627,7 @@ class SettingsWindow:
 
         tabs: dict[str, Any] = {
             "dictionaries": dictionaries_tab,
+            "learning": learning_tab,
             "hotkeys": hotkeys_tab,
             "statistics": statistics_tab,
             "updates": updates_tab,

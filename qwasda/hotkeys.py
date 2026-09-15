@@ -225,10 +225,12 @@ class HotkeyManager:
         binding = self._bindings[HotkeyAction.MANUAL_CONVERSION]
         if binding is None or binding.kind != "double_tap":
             return frozenset()
-        if binding.key == VK_CONTROL:
-            return frozenset({VK_CONTROL, VK_LCONTROL, VK_RCONTROL})
-        if binding.key == VK_SHIFT:
-            return frozenset({VK_SHIFT, VK_LSHIFT, VK_RSHIFT})
+        if binding.key in (VK_CONTROL, VK_SHIFT):
+            # Keep both familiar manual-conversion gestures available.  This
+            # makes legacy Ctrl and newer Shift configs behave identically.
+            return frozenset(
+                {VK_CONTROL, VK_LCONTROL, VK_RCONTROL, VK_SHIFT, VK_LSHIFT, VK_RSHIFT}
+            )
         return frozenset({VK_MENU, VK_LMENU, VK_RMENU})
 
     def close(self) -> None:

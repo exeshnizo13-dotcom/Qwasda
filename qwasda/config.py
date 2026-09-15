@@ -14,7 +14,7 @@ from .hotkeys import HotkeyBindings, default_hotkeys, parse_hotkeys, serialize_h
 from .updater import UpdateChannel
 
 
-def _get_qwasda_learned_sets() -> tuple[set[str], set[str], set[str], set[str]]:
+def _get_qwasda_learned_sets() -> tuple[set[str], set[str], set[str], set[str], set[str]]:
     """Get learned word sets from qwasda module (allows monkeypatching in tests)."""
     qwasda = sys.modules.get("qwasda")
     if qwasda:
@@ -23,11 +23,12 @@ def _get_qwasda_learned_sets() -> tuple[set[str], set[str], set[str], set[str]]:
             cast(set[str], qwasda.FORCE_UK),
             cast(set[str], qwasda.BLOCK_UK),
             cast(set[str], qwasda.BLOCK_EN),
+            cast(set[str], qwasda.BLOCK_RU),
         )
     # Fallback to module-level sets from learning
-    from .learning import _block_en, _block_uk, _force_en, _force_uk
+    from .learning import _block_en, _block_ru, _block_uk, _force_en, _force_uk
 
-    return _force_en, _force_uk, _block_uk, _block_en
+    return _force_en, _force_uk, _block_uk, _block_en, _block_ru
 
 
 @dataclass
@@ -36,6 +37,7 @@ class Config:
 
     enabled: bool = True
     auto_correct_enabled: bool = True
+    ru_to_uk_enabled: bool = True
     learning_enabled: bool = True
     min_autocorrect_len: int = 2
     min_en_to_uk: int = 2
@@ -75,12 +77,13 @@ class ConfigManager:
     @property
     def _learned(self) -> dict[str, set[str]]:
         """Get learned word sets from qwasda module (allows test monkeypatching)."""
-        force_en, force_uk, block_uk, block_en = _get_qwasda_learned_sets()
+        force_en, force_uk, block_uk, block_en, block_ru = _get_qwasda_learned_sets()
         return {
             "force_en": force_en,
             "force_uk": force_uk,
             "block_uk": block_uk,
             "block_en": block_en,
+            "block_ru": block_ru,
         }
 
     @property
@@ -108,6 +111,8 @@ class ConfigManager:
                     data["auto_correct_enabled"], bool
                 ):
                     self._config.auto_correct_enabled = data["auto_correct_enabled"]
+                if "ru_to_uk_enabled" in data and isinstance(data["ru_to_uk_enabled"], bool):
+                    self._config.ru_to_uk_enabled = data["ru_to_uk_enabled"]
                 if "learning_enabled" in data and isinstance(data["learning_enabled"], bool):
                     self._config.learning_enabled = data["learning_enabled"]
                 if (
@@ -150,12 +155,13 @@ class ConfigManager:
                 data = json.load(f)
             if isinstance(data, dict):
                 # Get the actual sets from qwasda module
-                force_en, force_uk, block_uk, block_en = _get_qwasda_learned_sets()
+                force_en, force_uk, block_uk, block_en, block_ru = _get_qwasda_learned_sets()
                 for key, target_set in [
                     ("force_en", force_en),
                     ("force_uk", force_uk),
                     ("block_uk", block_uk),
                     ("block_en", block_en),
+                    ("block_ru", block_ru),
                 ]:
                     vals = data.get(key)
                     if isinstance(vals, list):

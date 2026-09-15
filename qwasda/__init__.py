@@ -1,5 +1,5 @@
 """
-Qwasda — автоматичне перемикання розкладки клавіатури (EN ↔ UK).
+Qwasda — автоматичне перемикання розкладки клавіатури (EN ↔ UK, RU → UK).
 
 Автор: exeshnizo13
 Ліцензія: MIT
@@ -21,6 +21,7 @@ from .conversion import (
     EN_SINGLE_WORDS,
     ENG_AT_POS,
     SCAN_ENG,
+    SCAN_RUS,
     SCAN_UKR,
     UK_SINGLE_WORDS,
     ScanBuffer,
@@ -30,6 +31,7 @@ from .conversion import (
     is_word_text,
     manual_target,
     scans_to_eng,
+    scans_to_rus,
     scans_to_ukr,
 )
 from .custom_dicts import (
@@ -61,6 +63,7 @@ from .learning import (
     LearningManager,
     _block_en,
     _block_uk,
+    _block_ru,
     _force_en,
     _force_uk,
     block_en,
@@ -73,6 +76,7 @@ from .learning import (
 )
 from .learning import _block_en as BLOCK_EN
 from .learning import _block_uk as BLOCK_UK
+from .learning import _block_ru as BLOCK_RU
 
 # Module-level variables for backward compatibility with tests
 # These are the canonical sets from learning.py - tests monkeypatch these directly
@@ -85,6 +89,7 @@ from .tray import TrayIcon
 from .win32 import (
     CTRL_VKS,
     LANG_ENGLISH,
+    LANG_RUSSIAN,
     LANG_UKRAINIAN,
     MODIFIER_VKS,
     NAV_CLEAR_VKS,
@@ -151,6 +156,7 @@ def _reset_config_manager() -> None:
 enabled = True
 auto_correct_enabled = True
 learning_enabled = True
+ru_to_uk_enabled = True
 MIN_AUTOCORRECT_LEN = 2
 MIN_EN_TO_UK = 2
 DOUBLE_TAP_WINDOW = 0.4
@@ -171,10 +177,11 @@ def load_config() -> None:
     # If file doesn't exist, keep current module-level values (don't reset to defaults)
 
     # Update module-level variables from loaded config
-    global enabled, auto_correct_enabled, learning_enabled, MIN_AUTOCORRECT_LEN, MIN_EN_TO_UK, DOUBLE_TAP_WINDOW
+    global enabled, auto_correct_enabled, learning_enabled, ru_to_uk_enabled, MIN_AUTOCORRECT_LEN, MIN_EN_TO_UK, DOUBLE_TAP_WINDOW
     enabled = cm.config.enabled
     auto_correct_enabled = cm.config.auto_correct_enabled
     learning_enabled = cm.config.learning_enabled
+    ru_to_uk_enabled = cm.config.ru_to_uk_enabled
     MIN_AUTOCORRECT_LEN = cm.config.min_autocorrect_len
     MIN_EN_TO_UK = cm.config.min_en_to_uk
     DOUBLE_TAP_WINDOW = cm.config.double_tap_window
@@ -186,6 +193,7 @@ def save_config() -> None:
     cm.config.enabled = enabled
     cm.config.auto_correct_enabled = auto_correct_enabled
     cm.config.learning_enabled = learning_enabled
+    cm.config.ru_to_uk_enabled = ru_to_uk_enabled
     cm.config.min_autocorrect_len = MIN_AUTOCORRECT_LEN
     cm.config.min_en_to_uk = MIN_EN_TO_UK
     cm.config.double_tap_window = DOUBLE_TAP_WINDOW
@@ -222,6 +230,7 @@ __all__ = [
     "DictionaryLanguage",
     "SortedWordIndex",
     "scans_to_eng",
+    "scans_to_rus",
     "scans_to_ukr",
     "manual_target",
     "autocorrect_target",
@@ -260,6 +269,7 @@ __all__ = [
     "forget_all",
     "LANG_UKRAINIAN",
     "LANG_ENGLISH",
+    "LANG_RUSSIAN",
     "VK_SPACE",
     "VK_RETURN",
     "VK_TAB",
@@ -282,6 +292,7 @@ __all__ = [
     "NAV_CLEAR_VKS",
     "OEM_PUNCT_VKS",
     "SCAN_ENG",
+    "SCAN_RUS",
     "SCAN_UKR",
     "ENG_AT_POS",
 ]

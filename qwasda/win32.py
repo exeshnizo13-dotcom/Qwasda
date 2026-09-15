@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes
 from ctypes import wintypes
+from collections.abc import Callable
 
 # =============================================================================
 # Virtual Key Codes
@@ -41,6 +42,7 @@ VK_RMENU = 0xA5
 # Language IDs
 LANG_ENGLISH = 0x0409
 LANG_UKRAINIAN = 0x0422
+LANG_RUSSIAN = 0x0419
 
 # Hook constants
 WH_KEYBOARD_LL = 13
@@ -52,6 +54,9 @@ WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 WM_QUIT = 0x0012
 WM_HOTKEY = 0x0312
+WM_POWERBROADCAST = 0x0218
+WM_APP = 0x8000
+WM_APP_REARM_HOOKS = WM_APP + 0x51
 WM_INPUTLANGCHANGEREQUEST = 0x0050
 
 WM_LBUTTONDOWN = 0x0201
@@ -70,8 +75,15 @@ LLMHF_INJECTED = 0x01
 KLF_ACTIVATE = 0x00000001
 ERROR_ALREADY_EXISTS = 183
 
+# Power notification values (RegisterSuspendResumeNotification).
+DEVICE_NOTIFY_CALLBACK = 0x00000002
+PBT_APMSUSPEND = 0x0004
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+
 # Modifier key sets
 CTRL_VKS = frozenset({VK_CONTROL, VK_LCONTROL, VK_RCONTROL})
+SHIFT_VKS = frozenset({VK_SHIFT, VK_LSHIFT, VK_RSHIFT})
 ALT_VKS = frozenset({VK_MENU, VK_LMENU, VK_RMENU})
 WIN_VKS = frozenset({VK_LWIN, VK_RWIN})
 MODIFIER_VKS = frozenset(
@@ -154,6 +166,10 @@ class MSLLHOOKSTRUCT(ctypes.Structure):
         ("time", wintypes.DWORD),
         ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
     ]
+
+
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
 
 
 class GUITHREADINFO(ctypes.Structure):
@@ -267,6 +283,8 @@ user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.c_void_p]
 
 user32.GetKeyboardLayoutList.restype = ctypes.c_int
 user32.GetKeyboardLayoutList.argtypes = [ctypes.c_int, ctypes.c_void_p]
+user32.GetLastInputInfo.restype = wintypes.BOOL
+user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
 
 kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 kernel32.CreateMutexW.restype = wintypes.HANDLE
@@ -276,11 +294,60 @@ kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
 kernel32.CloseHandle.restype = wintypes.BOOL
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
 kernel32.GetLastError.restype = wintypes.DWORD
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 
 user32.RegisterHotKey.restype = wintypes.BOOL
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
 user32.UnregisterHotKey.restype = wintypes.BOOL
 user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+
+# Power callbacks are delivered on a system worker thread.  The callback
+# must therefore only signal the application's message thread; it must never
+# manipulate hooks directly.
+_POWER_CALLBACK = ctypes.WINFUNCTYPE(
+    wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.c_void_p
+)
+user32.RegisterSuspendResumeNotification.restype = ctypes.c_void_p
+user32.RegisterSuspendResumeNotification.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+user32.UnregisterSuspendResumeNotification.restype = wintypes.BOOL
+user32.UnregisterSuspendResumeNotification.argtypes = [ctypes.c_void_p]
+
+
+class SuspendResumeRegistration:
+    """Keep the callback and subscription alive until explicit cleanup."""
+
+    def __init__(self, callback: Callable[[int], None]):
+        # Callable is imported lazily to keep this low-level module lightweight.
+        self._callback_fn = _POWER_CALLBACK(self._dispatch)
+        self._callback = callback
+        self._params = _DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS(
+            self._callback_fn, None
+        )
+        self.handle = user32.RegisterSuspendResumeNotification(
+            ctypes.byref(self._params), DEVICE_NOTIFY_CALLBACK
+        )
+
+    def _dispatch(self, _context: object, event_type: int, _setting: object) -> int:
+        try:
+            self._callback(int(event_type))
+        except Exception:
+            # Never let an exception escape a ctypes callback into Windows.
+            return 0
+        return 0
+
+    def close(self) -> None:
+        if self.handle:
+            user32.UnregisterSuspendResumeNotification(self.handle)
+            self.handle = None
+        self._callback = lambda _event: None
+        self._callback_fn = None
+
+
+class _DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS(ctypes.Structure):
+    _fields_ = [("Callback", _POWER_CALLBACK), ("Context", ctypes.c_void_p)]
 
 
 # =============================================================================
@@ -353,6 +420,15 @@ def get_foreground_layout() -> int:
     if hkl:
         _seen_hkl[lang] = hkl
     return int(lang)
+
+
+def get_last_input_tick() -> int | None:
+    """Return the last user-input tick for the current interactive session."""
+    info = LASTINPUTINFO()
+    info.cbSize = ctypes.sizeof(info)
+    if not user32.GetLastInputInfo(ctypes.byref(info)):
+        return None
+    return int(info.dwTime)
 
 
 def set_foreground_layout(lang_id: int) -> None:

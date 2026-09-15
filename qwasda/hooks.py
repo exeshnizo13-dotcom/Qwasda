@@ -4,7 +4,7 @@ Low-level keyboard and mouse hooks for Qwasda.
 Implements:
 - Keyboard LL hook: captures keystrokes, manages buffers, triggers corrections
 - Mouse LL hook: clears buffers on click (focus change)
-- DoubleTapDetector: recognizes double-Ctrl tap for manual switch
+- DoubleTapDetector: recognizes a configurable modifier double-tap
 - CaretGuard: suppresses auto-correct after navigation keys
 """
 
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+import logging
 import queue
 import threading
 import time
@@ -33,6 +34,7 @@ from .win32 import (
     HOOKPROC,
     KBDLLHOOKSTRUCT,
     LANG_ENGLISH,
+    LANG_RUSSIAN,
     LANG_UKRAINIAN,
     LLKHF_INJECTED,
     LLMHF_INJECTED,
@@ -40,6 +42,7 @@ from .win32 import (
     MOUSE_DOWN_MSGS,
     MSLLHOOKSTRUCT,
     NAV_CLEAR_VKS,
+    SHIFT_VKS,
     UP_MSGS,
     VK_BACK,
     VK_CAPITAL,
@@ -51,6 +54,7 @@ from .win32 import (
     WH_KEYBOARD_LL,
     WH_MOUSE_LL,
     WORD_BREAK_VKS,
+    kernel32,
     send_backspaces,
     send_key,
     send_key_shifted,
@@ -83,42 +87,68 @@ def _call_next_hook(hook: ctypes.c_void_p | None, n_code: int, w_param: int, l_p
 
 class DoubleTapDetector:
     """
-    Detects double-tap of trigger key (Ctrl).
+    Detects double-tap of the configured trigger modifier.
     Clean tap = key down + up with NO other keys pressed in between.
     Fires on SECOND key UP (so physical key is released before correction).
     """
 
-    __slots__ = ("_last_tap", "_down", "_interrupted", "_trigger_vks")
+    __slots__ = (
+        "_last_tap",
+        "_last_family",
+        "_down_family",
+        "_interrupted",
+        "_trigger_vks",
+    )
 
     def __init__(self, trigger_vks: frozenset[int] = CTRL_VKS):
         self._last_tap = 0.0
-        self._down = False
+        self._last_family: str | None = None
+        self._down_family: str | None = None
         self._interrupted = True
         self._trigger_vks = trigger_vks
 
-    def on_trigger_down(self) -> None:
-        if not self._down:
-            self._down = True
-            self._interrupted = False
+    @staticmethod
+    def _family(vk: int | None) -> str:
+        if vk in CTRL_VKS:
+            return "ctrl"
+        if vk in SHIFT_VKS:
+            return "shift"
+        if vk in ALT_VKS:
+            return "alt"
+        return "configured"
 
-    def on_trigger_up(self, now: float, window: float) -> bool:
+    def on_trigger_down(self, vk: int | None = None) -> None:
+        family = self._family(vk)
+        if self._down_family is None:
+            self._down_family = family
+            self._interrupted = False
+        elif self._down_family != family:
+            self.on_other_key()
+
+    def on_trigger_up(self, now: float, window: float, vk: int | None = None) -> bool:
         """
         Returns True if this is the second clean tap within window.
         """
-        self._down = False
-        if self._interrupted:
+        family = self._family(vk)
+        matching_down = self._down_family == family
+        self._down_family = None
+        if self._interrupted or not matching_down:
             self._last_tap = 0.0
+            self._last_family = None
             return False
-        if self._last_tap and now - self._last_tap < window:
+        if self._last_tap and self._last_family == family and now - self._last_tap < window:
             self._last_tap = 0.0
+            self._last_family = None
             return True
         self._last_tap = now
+        self._last_family = family
         return False
 
     def on_other_key(self) -> None:
         """Any other key dirties the current tap."""
         self._interrupted = True
         self._last_tap = 0.0
+        self._last_family = None
 
     def is_trigger(self, vk: int) -> bool:
         return vk in self._trigger_vks
@@ -127,7 +157,8 @@ class DoubleTapDetector:
         """Replace the configured double-tap modifiers and reset partial state."""
         self._trigger_vks = trigger_vks
         self._last_tap = 0.0
-        self._down = False
+        self._last_family = None
+        self._down_family = None
         self._interrupted = True
 
 
@@ -267,17 +298,18 @@ class CorrectionWorker:
         self.config = config
         self.get_layout = get_layout_func
         self.statistics = statistics
+        self._logger = logging.getLogger("qwasda.correction")
 
         self._queue: queue.Queue[CorrectionTask | None] = queue.Queue()
         # Correction paths update undo state while already holding this lock.
         # An RLock keeps those nested state transitions from deadlocking the
         # worker after the first batched or manual conversion.
         self._lock = threading.RLock()
-        # Once a real word boundary is queued, hold subsequent physical input
-        # until that word has been checked.  This makes the boundary a strict
-        # ordering point: the second word cannot overtake correction of the
-        # first one merely because the background thread was scheduled late.
-        self._input_gate = threading.Lock()
+        # Hook callbacks must never wait for the worker.  These events let the
+        # hook request state invalidation while the worker owns its lock.
+        self._clear_pending_requested = threading.Event()
+        self._clear_undo_requested = threading.Event()
+        self._seq_lock = threading.Lock()
         self._correcting = False
         self._input_seq = 0
         self._pending_corrections: list[tuple[int, str, int, int, bool]] = []
@@ -291,6 +323,8 @@ class CorrectionWorker:
         self._deferred_has_source_mismatch = False
         self._last_autocorrect: tuple[list[Scan], int, int, str, int, bool] | None = None
         self._autocorrect_undo_available = False
+        self._last_manual: tuple[list[PhraseSegment], int, int] | None = None
+        self._manual_undo_available = False
 
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -299,33 +333,39 @@ class CorrectionWorker:
         self._queue.put(task)
 
     def increment_seq(self) -> int:
-        with self._input_gate:
-            with self._lock:
-                self._input_seq += 1
-                return self._input_seq
+        with self._seq_lock:
+            self._input_seq += 1
+            return self._input_seq
 
     def reserve_input(self) -> None:
-        """Pause later physical key-down events until a boundary task finishes."""
-        self._input_gate.acquire()
+        """Compatibility no-op; hook callbacks must never block."""
 
     def release_input(self) -> None:
-        """Release a boundary reservation acquired by the keyboard hook."""
-        self._input_gate.release()
+        """Compatibility no-op for legacy callers."""
 
     def get_seq(self) -> int:
-        with self._lock:
+        with self._seq_lock:
             return self._input_seq
 
     def clear_autocorrect_undo(self) -> None:
-        with self._lock:
-            self._autocorrect_undo_available = False
-            self._last_autocorrect = None
+        self._clear_undo_requested.set()
 
     def clear_pending(self) -> None:
         """Discard confirmed corrections and unresolved phrase context."""
-        with self._lock:
+        self._clear_pending_requested.set()
+
+    def _consume_async_controls_locked(self) -> None:
+        """Apply hook-originated invalidations while the worker owns its lock."""
+        if self._clear_pending_requested.is_set():
+            self._clear_pending_requested.clear()
             self._pending_corrections.clear()
             self._clear_deferred_prefix()
+        if self._clear_undo_requested.is_set():
+            self._clear_undo_requested.clear()
+            self._autocorrect_undo_available = False
+            self._last_autocorrect = None
+            self._manual_undo_available = False
+            self._last_manual = None
 
     def _clear_deferred_prefix(self) -> None:
         self._deferred_prefix.clear()
@@ -344,11 +384,21 @@ class CorrectionWorker:
                 else:
                     self._do_auto(task)
             except Exception:
-                pass  # Log in production
+                self._logger.exception(
+                    "Correction task failed",
+                    extra={
+                        "layout": task.layout,
+                        "scan_count": len(task.scans),
+                        "separator": task.sep_vk,
+                        "manual": task.is_manual,
+                    },
+                )
             finally:
                 try:
-                    if task.input_reserved:
-                        self.release_input()
+                    # A failed SendInput/dictionary operation must not leave
+                    # the worker permanently rejecting all subsequent keys.
+                    with self._lock:
+                        self._correcting = False
                 finally:
                     self._queue.task_done()
 
@@ -364,6 +414,7 @@ class CorrectionWorker:
         from .conversion import autocorrect_replacement
 
         with self._lock:
+            self._consume_async_controls_locked()
             if self._correcting:
                 return
             self._correcting = True
@@ -390,7 +441,9 @@ class CorrectionWorker:
                 self.learning,
                 self.config.min_autocorrect_len,
                 self.config.min_en_to_uk,
+                getattr(self.config, "ru_to_uk_enabled", True),
             )
+            self._consume_async_controls_locked()
 
             if self._defer_or_confirm_prefix(task, converted, target):
                 self._correcting = False
@@ -538,20 +591,28 @@ class CorrectionWorker:
     def _scans_to_layout(self, scans: list[tuple[int, bool]], layout: int) -> str:
         from .conversion import scans_to_eng, scans_to_ukr
 
-        return scans_to_ukr(scans) if layout == LANG_UKRAINIAN else scans_to_eng(scans)
+        if layout == LANG_UKRAINIAN:
+            return scans_to_ukr(scans)
+        if layout == LANG_RUSSIAN:
+            from .conversion import scans_to_rus
+
+            return scans_to_rus(scans)
+        return scans_to_eng(scans)
 
     # -------------------------------------------------------------------------
     # Manual conversion
     # -------------------------------------------------------------------------
 
     def _do_manual(self, task: CorrectionTask) -> None:
-        from .conversion import convert_phrase
+        from .conversion import convert_phrase, manual_phrase_suffix
 
         with self._lock:
+            self._consume_async_controls_locked()
             if self._correcting:
                 return
             self._correcting = True
-            self.clear_pending()
+            self._pending_corrections.clear()
+            self._clear_deferred_prefix()
 
             # Auto-correct undo takes precedence over the phrase buffer.  The
             # buffer deliberately spans word boundaries and therefore still
@@ -563,15 +624,36 @@ class CorrectionWorker:
                 self._correcting = False
                 return
 
+            if self._manual_undo_available and self._last_manual:
+                original_segments, strip_len, original_layout = self._last_manual
+                self._replace_phrase(original_segments, strip_len, original_layout)
+                self._manual_undo_available = False
+                self._last_manual = None
+                self._correcting = False
+                return
+
             layout = self.get_layout(True)
             phrase = task.phrase or []
+            phrase = manual_phrase_suffix(
+                phrase,
+                layout,
+                self.dict_loader,
+                self.learning,
+                self.config.min_autocorrect_len,
+                self.config.min_en_to_uk,
+                getattr(self.config, "ru_to_uk_enabled", True),
+            )
 
             if phrase:
                 result = convert_phrase(phrase, layout)
                 if result[0] is not None:
                     segments, strip_len, target = result
+                    original_segments = self._render_phrase(phrase, layout)
                     self._replace_phrase(segments, strip_len, target)
-                    self.clear_autocorrect_undo()
+                    self._last_manual = (original_segments, strip_len, layout)
+                    self._manual_undo_available = True
+                    self._autocorrect_undo_available = False
+                    self._last_autocorrect = None
                     if self.statistics:
                         self.statistics.record_layout_switch()
                         self.statistics.record_manual_conversion()
@@ -582,6 +664,23 @@ class CorrectionWorker:
                     return
 
             self._correcting = False
+
+    def _render_phrase(self, phrase: list[PhraseToken], layout: int) -> list[PhraseSegment]:
+        from .conversion import scans_to_eng, scans_to_rus, scans_to_ukr
+
+        segments: list[PhraseSegment] = []
+        for kind, value in phrase:
+            if kind == "w":
+                if layout == LANG_UKRAINIAN:
+                    text = scans_to_ukr(value)
+                elif layout == LANG_RUSSIAN:
+                    text = scans_to_rus(value)
+                else:
+                    text = scans_to_eng(value)
+                segments.append(("text", text))
+            else:
+                segments.append(("sep", value))
+        return segments
 
     def _defer_or_confirm_prefix(
         self,
@@ -621,7 +720,17 @@ class CorrectionWorker:
                 and bool(task.scans)
                 and self._deferred_has_source_mismatch
             )
-            correction_confirms = converted is not None and target == target_layout
+            # A later correction alone is not enough to reinterpret an
+            # otherwise-valid prefix.  Sentences such as ``це ... clanfolk``
+            # may start with a word valid in both physical readings; treating
+            # the final English name as confirmation rewrites the whole
+            # Ukrainian sentence.  Require an actual source-language mismatch
+            # inside the retained run before a correction can confirm it.
+            correction_confirms = (
+                converted is not None
+                and target == target_layout
+                and self._deferred_has_source_mismatch
+            )
             if layout_confirms or correction_confirms:
                 self._pending_corrections = (
                     list(self._deferred_prefix) + self._pending_corrections
@@ -648,7 +757,14 @@ class CorrectionWorker:
                     else:
                         source = scans_to_ukr(task.scans).lower()
                         source_is_valid = self.dict_loader.contains_uk(source)
-                    self._deferred_has_source_mismatch |= not source_is_valid
+                    # A valid word in the current layout resolves the earlier
+                    # ambiguity in favour of that layout.  Do not retain it,
+                    # or a much later foreign/proper name could convert the
+                    # entire correct sentence as one pending batch.
+                    if source_is_valid:
+                        self._clear_deferred_prefix()
+                        return False
+                    self._deferred_has_source_mismatch = True
                 self._deferred_prefix.append(
                     (len(task.scans), text, target_layout, task.sep_vk, task.sep_shifted)
                 )
@@ -748,9 +864,14 @@ class CorrectionWorker:
         orig_scans, from_layout, to_layout, converted, sep_vk, sep_shifted = info
         from .conversion import scans_to_eng, scans_to_ukr
 
-        orig_text = (
-            scans_to_ukr(orig_scans) if from_layout == LANG_UKRAINIAN else scans_to_eng(orig_scans)
-        )
+        if from_layout == LANG_UKRAINIAN:
+            orig_text = scans_to_ukr(orig_scans)
+        elif from_layout == LANG_RUSSIAN:
+            from .conversion import scans_to_rus
+
+            orig_text = scans_to_rus(orig_scans)
+        else:
+            orig_text = scans_to_eng(orig_scans)
 
         send_backspaces(len(converted) + (1 if sep_vk else 0))
         time.sleep(0.02)
@@ -801,11 +922,33 @@ class KeyboardHook:
         self._cached_layout = LANG_ENGLISH
         self._cached_layout_time = 0.0
         self._word_layout: int | None = None
+        self._restore_layout_on_next_letter = False
         self._shortcut_modifiers_down: set[str] = set()
+        self._last_event_time = 0.0
+        self._last_event_tick: int | None = None
+        self._callback_seen = False
+        self._callback_count = 0
+        self._install_last_error: int | None = None
+        self._install_generation = 0
 
     def install(self, hinst: int) -> bool:
         self._callback = HOOKPROC(self._hook_proc)
         self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._callback, hinst, 0)
+        self._install_last_error = None if self._hook is not None else int(kernel32.GetLastError())
+        if self._hook is not None:
+            self._install_generation += 1
+            self._last_event_time = time.monotonic()
+            self._last_event_tick = None
+            self._callback_seen = False
+            self._callback_count = 0
+        logging.getLogger("qwasda.hooks").info(
+            "Keyboard hook install result",
+            extra={
+                "registered": self._hook is not None,
+                "generation": self._install_generation,
+                "win32_error": self._install_last_error,
+            },
+        )
         return self._hook is not None
 
     def uninstall(self) -> None:
@@ -818,10 +961,47 @@ class KeyboardHook:
         """Check if hook is installed."""
         return self._hook is not None
 
+    def health_snapshot(self) -> dict[str, object]:
+        """Expose registration and callback telemetry for diagnostics."""
+        return {
+            "registered": self.is_installed(),
+            "generation": self._install_generation,
+            "last_event_tick": self._last_event_tick,
+            "callback_seen": self._callback_seen,
+            "callback_count": self._callback_count,
+            "install_last_error": self._install_last_error,
+            "last_event_age": (
+                round(time.monotonic() - self._last_event_time, 1)
+                if self._last_event_time
+                else None
+            ),
+        }
+
     def clear_typed_scans(self) -> None:
         """Discard the partial word when the caret moves outside this hook."""
         self._typed_scans.clear()
         self._word_layout = None
+        self._restore_layout_on_next_letter = False
+
+    def reset_runtime_state(self) -> None:
+        """Clear state that can straddle a suspend/resume boundary."""
+        self.clear_typed_scans()
+        self._last_hwnd = None
+        self._shortcut_modifiers_down.clear()
+        self.double_tap.on_other_key()
+
+    def _restore_partial_word_layout(self) -> None:
+        """Keep an edited word in the layout captured by its first letter.
+
+        A background correction can finish between physical key events and
+        leave its target layout active.  If that happens while Backspace is
+        editing the current word, the unchanged prefix and the newly typed
+        suffix would otherwise be produced in different layouts.
+        """
+        if not self._typed_scans or self._word_layout is None:
+            return
+        if self.get_layout(True) != self._word_layout:
+            set_foreground_layout(self._word_layout)
 
     def _enqueue_auto(
         self,
@@ -831,27 +1011,25 @@ class KeyboardHook:
         sep_shifted: bool,
         suppress_separator: bool = False,
     ) -> None:
-        """Queue a boundary check and keep later input behind a real word."""
-        reserved = bool(scans)
-        if reserved:
-            self.worker.reserve_input()
-        try:
-            self.worker.enqueue(
-                CorrectionTask(
-                    scans=scans,
-                    layout=layout,
-                    sep_vk=sep_vk,
-                    sep_shifted=sep_shifted,
-                    seq=self.worker._input_seq,
-                    is_manual=False,
-                    input_reserved=reserved,
-                    separator_suppressed=suppress_separator,
-                )
+        """Queue a boundary check without blocking the low-level callback."""
+        current_seq = getattr(self.worker, "_input_seq", None)
+        if isinstance(current_seq, int):
+            seq = current_seq
+        else:
+            get_seq = getattr(self.worker, "get_seq", None)
+            seq = get_seq() if callable(get_seq) else 0
+        self.worker.enqueue(
+            CorrectionTask(
+                scans=scans,
+                layout=layout,
+                sep_vk=sep_vk,
+                sep_shifted=sep_shifted,
+                seq=seq,
+                is_manual=False,
+                input_reserved=False,
+                separator_suppressed=suppress_separator,
             )
-        except BaseException:
-            if reserved:
-                self.worker.release_input()
-            raise
+        )
 
     def _hook_proc(self, nCode: int, wParam: int, lParam: int) -> int:
         if nCode < 0:
@@ -866,6 +1044,10 @@ class KeyboardHook:
         flags = kb.flags
         vk = kb.vkCode
         sc = kb.scanCode
+        self._last_event_tick = int(kb.time)
+        self._callback_seen = True
+        self._callback_count += 1
+        self._last_event_time = time.monotonic()
 
         # Ignore injected events (our own SendInput)
         if flags & LLKHF_INJECTED:
@@ -881,7 +1063,7 @@ class KeyboardHook:
         if (
             is_up
             and self.double_tap.is_trigger(vk)
-            and self.double_tap.on_trigger_up(time.time(), self.config.double_tap_window)
+            and self.double_tap.on_trigger_up(time.time(), self.config.double_tap_window, vk)
             and self.enabled_flag.is_set()
         ):
             self.worker.enqueue(
@@ -919,7 +1101,7 @@ class KeyboardHook:
 
         # Trigger key (Ctrl) down
         if self.double_tap.is_trigger(vk):
-            self.double_tap.on_trigger_down()
+            self.double_tap.on_trigger_down(vk)
             return _call_next_hook(self._hook, nCode, wParam, lParam)
 
         # Any other key dirties the tap
@@ -953,6 +1135,10 @@ class KeyboardHook:
             self.worker.clear_pending()
             if not self._typed_scans:
                 self._word_layout = None
+                self._restore_layout_on_next_letter = False
+            else:
+                self._restore_layout_on_next_letter = True
+                self._restore_partial_word_layout()
             return _call_next_hook(self._hook, nCode, wParam, lParam)
 
         # Navigation keys - clear buffers, set caret guard
@@ -990,6 +1176,10 @@ class KeyboardHook:
         if sc in LETTER_SCANS:
             if not self._typed_scans:
                 self._word_layout = self.get_layout(True)
+                self._restore_layout_on_next_letter = False
+            elif self._restore_layout_on_next_letter:
+                self._restore_partial_word_layout()
+                self._restore_layout_on_next_letter = False
             shifted = bool(user32.GetKeyState(VK_SHIFT) & 0x8000) ^ bool(
                 user32.GetKeyState(VK_CAPITAL) & 0x0001
             )
@@ -1053,10 +1243,31 @@ class MouseHook:
         self.caret_guard = caret_guard
         self._hook: ctypes.c_void_p | None = None
         self._callback: Any = None
+        self._install_generation = 0
+        self._last_event_time = 0.0
+        self._last_event_tick: int | None = None
+        self._callback_seen = False
+        self._callback_count = 0
+        self._install_last_error: int | None = None
 
     def install(self, hinst: int) -> bool:
         self._callback = HOOKPROC(self._hook_proc)
         self._hook = user32.SetWindowsHookExW(WH_MOUSE_LL, self._callback, hinst, 0)
+        self._install_last_error = None if self._hook is not None else int(kernel32.GetLastError())
+        if self._hook is not None:
+            self._install_generation += 1
+            self._last_event_time = time.monotonic()
+            self._last_event_tick = None
+            self._callback_seen = False
+            self._callback_count = 0
+        logging.getLogger("qwasda.hooks").info(
+            "Mouse hook install result",
+            extra={
+                "registered": self._hook is not None,
+                "generation": self._install_generation,
+                "win32_error": self._install_last_error,
+            },
+        )
         return self._hook is not None
 
     def uninstall(self) -> None:
@@ -1069,11 +1280,33 @@ class MouseHook:
         """Check if hook is installed."""
         return self._hook is not None
 
+    def health_snapshot(self) -> dict[str, object]:
+        """Expose registration and callback telemetry for diagnostics."""
+        return {
+            "registered": self.is_installed(),
+            "generation": self._install_generation,
+            "last_event_tick": self._last_event_tick,
+            "callback_seen": self._callback_seen,
+            "callback_count": self._callback_count,
+            "install_last_error": self._install_last_error,
+            "last_event_age": (
+                round(time.monotonic() - self._last_event_time, 1)
+                if self._last_event_time
+                else None
+            ),
+        }
+
     def _hook_proc(self, nCode: int, wParam: int, lParam: int) -> int:
-        if nCode < 0 or wParam not in MOUSE_DOWN_MSGS:
+        if nCode < 0:
             return _call_next_hook(self._hook, nCode, wParam, lParam)
 
         ms = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+        self._last_event_tick = int(ms.time)
+        self._callback_seen = True
+        self._callback_count += 1
+        self._last_event_time = time.monotonic()
+        if wParam not in MOUSE_DOWN_MSGS:
+            return _call_next_hook(self._hook, nCode, wParam, lParam)
         if ms.flags & LLMHF_INJECTED:
             return _call_next_hook(self._hook, nCode, wParam, lParam)
 
@@ -1087,4 +1320,8 @@ class MouseHook:
         self.phrase_buffer.clear()
         self.worker.clear_pending()
         self.worker.clear_autocorrect_undo()
-        self.caret_guard.on_nav()
+        # A mouse click starts a fresh input context.  The previous phrase
+        # cannot tell us whether the destination is an existing word or a new
+        # empty field, so carrying navigation suppression across the click
+        # incorrectly skips the first word in the common focus-change case.
+        self.caret_guard.on_focus_change()
