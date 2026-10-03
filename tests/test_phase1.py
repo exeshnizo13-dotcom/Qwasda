@@ -99,67 +99,171 @@ def test_watchdog_calls_callback_once_after_timeout():
         watchdog.stop()
 
 
-def test_hook_health_detects_non_null_but_stale_hooks(monkeypatch):
-    from qwasda.health_monitor import HookHealthCheck, HealthStatus
-
-    stale = []
-    ticks = iter([100, 200, 300, 400])
+def _hook_health_doubles():
+    state = {
+        "keyboard": {
+            "registered": True,
+            "generation": 1,
+            "callback_seen": True,
+            "callback_count": 1,
+            "last_event_monotonic": 0.0,
+        },
+        "mouse": {
+            "registered": True,
+            "generation": 1,
+            "callback_seen": True,
+            "callback_count": 1,
+            "last_event_monotonic": 0.0,
+        },
+    }
 
     class Hook:
-        def __init__(self, kind):
-            self.kind = kind
+        def __init__(self, name):
+            self.name = name
 
         def is_installed(self):
-            return True
+            return state[self.name]["registered"]
 
         def health_snapshot(self):
-            return {"registered": True, "generation": 1, "last_event_tick": 100}
+            return dict(state[self.name])
 
+    return state, Hook("keyboard"), Hook("mouse")
+
+
+def test_hook_health_ignores_short_telemetry_gap(monkeypatch):
+    from qwasda.health_monitor import HealthStatus, HookHealthCheck
+
+    clock = {"now": 0.0}
+    ticks = iter([100, 200, 300, 400])
+    monkeypatch.setattr("qwasda.health_monitor.time.monotonic", lambda: clock["now"])
     monkeypatch.setattr("qwasda.health_monitor.get_last_input_tick", lambda: next(ticks))
-    check = HookHealthCheck(Hook("kb"), Hook("mouse"), on_stale=lambda: stale.append(True))
-
-    assert check.check().status is HealthStatus.HEALTHY
-    assert check.check().status is HealthStatus.HEALTHY
-    assert check.check().status is HealthStatus.HEALTHY
-    result = check.check()
-    assert result.status is HealthStatus.UNHEALTHY
-    assert result.metadata["liveness"] == "stale"
-    assert stale == [True]
-
-
-def test_hook_health_does_not_rearm_again_for_generation_only_change(monkeypatch):
-    from qwasda.health_monitor import HookHealthCheck, HealthStatus
-
+    _, keyboard, mouse = _hook_health_doubles()
     stale = []
-    ticks = iter([100, 200, 300, 400, 500, 600])
-    state = {"generation": 1, "event_tick": 100}
+    check = HookHealthCheck(
+        keyboard,
+        mouse,
+        on_stale=lambda request: stale.append(request),
+        stale_after=25.0,
+    )
 
-    class Hook:
+    assert check.check().status is HealthStatus.HEALTHY
+    for now in (5.0, 10.0, 20.0):
+        clock["now"] = now
+        assert check.check().status is HealthStatus.HEALTHY
+    assert stale == []
+
+
+def test_hook_health_requests_one_pair_recovery_after_long_stale_window(monkeypatch):
+    from qwasda.health_monitor import HealthStatus, HookHealthCheck
+
+    clock = {"now": 0.0}
+    ticks = iter([100, 200, 300])
+    monkeypatch.setattr("qwasda.health_monitor.time.monotonic", lambda: clock["now"])
+    monkeypatch.setattr("qwasda.health_monitor.get_last_input_tick", lambda: next(ticks))
+    _, keyboard, mouse = _hook_health_doubles()
+    requests = []
+    check = HookHealthCheck(keyboard, mouse, on_stale=requests.append, stale_after=25.0)
+
+    check.check()
+    clock["now"] = 26.0
+    result = check.check()
+
+    assert result.status is HealthStatus.DEGRADED
+    assert result.metadata["decision"] == "rearm_pair"
+    assert requests[0]["affected_hooks"] == ("keyboard", "mouse")
+    assert requests[0]["reason"] == "liveness"
+
+
+def test_hook_health_recovers_only_stale_component(monkeypatch):
+    from qwasda.health_monitor import HookHealthCheck
+
+    clock = {"now": 0.0}
+    ticks = iter([100, 200])
+    state, keyboard, mouse = _hook_health_doubles()
+    requests = []
+    monkeypatch.setattr("qwasda.health_monitor.time.monotonic", lambda: clock["now"])
+    monkeypatch.setattr("qwasda.health_monitor.get_last_input_tick", lambda: next(ticks))
+    check = HookHealthCheck(keyboard, mouse, on_stale=requests.append, stale_after=25.0)
+
+    check.check()
+    clock["now"] = 26.0
+    state["mouse"]["callback_count"] = 2
+    state["mouse"]["last_event_monotonic"] = 26.0
+    result = check.check()
+
+    assert result.metadata["decision"] == "rearm_keyboard"
+    assert requests[0]["affected_hooks"] == ("keyboard",)
+
+
+def test_hook_health_rearm_success_resets_generation_and_starts_cooldown(monkeypatch):
+    from qwasda.health_monitor import HookHealthCheck
+
+    clock = {"now": 0.0}
+    ticks = iter([100, 200, 300])
+    state, keyboard, mouse = _hook_health_doubles()
+    requests = []
+    monkeypatch.setattr("qwasda.health_monitor.time.monotonic", lambda: clock["now"])
+    monkeypatch.setattr("qwasda.health_monitor.get_last_input_tick", lambda: next(ticks))
+    check = HookHealthCheck(keyboard, mouse, on_stale=requests.append, stale_after=25.0)
+
+    check.check()
+    clock["now"] = 26.0
+    check.check()
+    check.mark_rearm_success(("keyboard", "mouse"))
+    state["keyboard"].update({"generation": 2, "callback_count": 0, "callback_seen": False, "last_event_monotonic": None})
+    state["mouse"].update({"generation": 2, "callback_count": 0, "callback_seen": False, "last_event_monotonic": None})
+    clock["now"] = 31.0
+
+    assert check.check().metadata["cooldown_active"] is True
+    assert len(requests) == 1
+
+
+def test_hook_health_waits_for_first_callback_of_new_generation(monkeypatch):
+    from qwasda.health_monitor import HookHealthCheck
+
+    clock = {"now": 0.0}
+    ticks = iter([100, 200, 300])
+    state, keyboard, mouse = _hook_health_doubles()
+    requests = []
+    monkeypatch.setattr("qwasda.health_monitor.time.monotonic", lambda: clock["now"])
+    monkeypatch.setattr("qwasda.health_monitor.get_last_input_tick", lambda: next(ticks))
+    check = HookHealthCheck(keyboard, mouse, on_stale=requests.append, stale_after=25.0)
+
+    check.check()
+    state["keyboard"].update({"generation": 2, "callback_count": 0, "callback_seen": False, "last_event_monotonic": None})
+    state["mouse"].update({"generation": 2, "callback_count": 0, "callback_seen": False, "last_event_monotonic": None})
+    clock["now"] = 60.0
+    assert check.check().metadata["liveness"] == "healthy"
+    assert requests == []
+
+
+def test_hook_health_reports_registration_failure_separately(monkeypatch):
+    from qwasda.health_monitor import HookHealthCheck
+
+    requests = []
+    ticks = iter([100])
+
+    class FailedHook:
         def is_installed(self):
-            return True
+            return False
 
         def health_snapshot(self):
             return {
-                "registered": True,
-                "generation": state["generation"],
-                "last_event_tick": state["event_tick"],
+                "registered": False,
+                "generation": 1,
+                "callback_seen": False,
+                "callback_count": 0,
+                "install_last_error": 5,
             }
 
     monkeypatch.setattr("qwasda.health_monitor.get_last_input_tick", lambda: next(ticks))
-    check = HookHealthCheck(Hook(), Hook(), on_stale=lambda: stale.append(True))
+    check = HookHealthCheck(FailedHook(), FailedHook(), on_stale=requests.append)
 
-    for _ in range(4):
-        result = check.check()
-    assert result.status is HealthStatus.UNHEALTHY
-    assert stale == [True]
+    result = check.check()
 
-    state["generation"] = 2
-    assert check.check().status is HealthStatus.UNHEALTHY
-    assert stale == [True]
-
-    state["event_tick"] = 600
-    assert check.check().status is HealthStatus.HEALTHY
-    assert stale == [True]
+    assert result.metadata["liveness"] == "registration_failure"
+    assert result.metadata["decision"] == "rearm_keyboard"
+    assert requests[0]["reason"] == "registration_failure"
 
 
 def test_hook_health_ignores_idle_hook_before_first_callback(monkeypatch):
@@ -388,6 +492,50 @@ def test_rearm_hooks_resets_state_and_reinstalls_keyboard_before_mouse():
         ("kb-install", 123),
         ("mouse-install", 123),
     ]
+
+
+def test_rearm_hooks_notifies_only_after_real_registration_failures():
+    from qwasda.engine import QwasdaEngine
+
+    app = QwasdaEngine.__new__(QwasdaEngine)
+    app._rearm_lock = threading.Lock()
+    app._hook_hinst = 123
+    app._rearm_posted = threading.Event()
+    app.phrase_buffer = MagicMock()
+    app.typed_scans = []
+    app.caret_guard = MagicMock()
+    app.worker = MagicMock()
+    app.tray = MagicMock()
+    app._hook_health_check = None
+
+    class FailedHook:
+        _install_generation = 1
+        _install_last_error = 5
+
+        def reset_runtime_state(self):
+            pass
+
+        def uninstall(self):
+            pass
+
+        def install(self, _hinst):
+            return False
+
+    class HealthyMouse:
+        _install_generation = 1
+        _install_last_error = None
+
+        def uninstall(self):
+            pass
+
+        def install(self, _hinst):
+            return True
+
+    app.kb_hook = FailedHook()
+    app.mouse_hook = HealthyMouse()
+
+    assert app._rearm_hooks("liveness", ("keyboard",)) is False
+    app.tray.notify.assert_called_once_with("Qwasda не змогла відновити input hooks", "Qwasda")
 
 
 def test_correction_worker_state_lock_is_reentrant():

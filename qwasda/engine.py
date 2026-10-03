@@ -24,7 +24,7 @@ import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .config import Config
@@ -152,6 +152,8 @@ class QwasdaEngine:
         # Last window handle
         self._last_hwnd: int | None = None
         self._health_monitor: HealthMonitor | None = None
+        self._hook_health_check: Any | None = None
+        self._pending_hook_recovery: dict[str, object] | None = None
         self._cleanup_done = False
         self._hook_hinst: int | None = None
         self._power_registration: SuspendResumeRegistration | None = None
@@ -323,7 +325,12 @@ class QwasdaEngine:
             self.kb_hook,
             self.caret_guard,
         )
-        self.mouse_hook.install(hinst)
+        if not self.mouse_hook.install(hinst):
+            self.kb_hook.uninstall()
+            ctypes.windll.user32.MessageBoxW(
+                None, "Не вдалося встановити input hooks.", "Qwasda", 0x10
+            )
+            return 1
 
         self.settings = SettingsWindow(
             config=self.config,
@@ -376,14 +383,13 @@ class QwasdaEngine:
         )
 
         self._health_monitor.register_check(DictionaryHealthCheck(self.dict_loader))
-        self._health_monitor.register_check(
-            HookHealthCheck(
-                self.kb_hook,
-                self.mouse_hook,
-                on_stale=self._request_hook_rearm,
-                on_healthy=self._on_hooks_healthy,
-            )
+        self._hook_health_check = HookHealthCheck(
+            self.kb_hook,
+            self.mouse_hook,
+            on_stale=self._request_hook_rearm,
+            on_healthy=self._on_hooks_healthy,
         )
+        self._health_monitor.register_check(self._hook_health_check)
         self._health_monitor.register_check(WorkerHealthCheck(self.worker))
         self._health_monitor.register_check(TrayHealthCheck(self.tray))
 
@@ -407,7 +413,13 @@ class QwasdaEngine:
                 self._handle_hotkey(int(msg.wParam))
                 continue
             if msg.message == WM_APP_REARM_HOOKS:
-                self._rearm_hooks("liveness" if int(msg.wParam) == 0 else "resume")
+                if int(msg.wParam) == 0:
+                    request = self._pending_hook_recovery
+                    self._pending_hook_recovery = None
+                    affected = request.get("affected_hooks") if request else None
+                    self._rearm_hooks("liveness", affected)
+                else:
+                    self._rearm_hooks("resume")
                 continue
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
@@ -471,10 +483,12 @@ class QwasdaEngine:
             if not user32.PostThreadMessageW(thread_id, WM_APP_REARM_HOOKS, event_type, 0):
                 self._rearm_posted.clear()
 
-    def _request_hook_rearm(self) -> None:
-        """Ask the owning message thread to rearm a stale hook pair."""
+    def _request_hook_rearm(self, request: dict[str, object] | None = None) -> None:
+        """Ask the owning message thread to rearm only affected hooks."""
         if not hasattr(self, "_rearm_posted"):
             self._rearm_posted = threading.Event()
+        if request is not None:
+            self._pending_hook_recovery = request
         thread_id = self._message_thread_id
         if thread_id is not None and not self._rearm_posted.is_set():
             self._rearm_posted.set()
@@ -484,8 +498,12 @@ class QwasdaEngine:
     def _on_hooks_healthy(self) -> None:
         """HookHealthCheck callback after a real hook callback resumes."""
 
-    def _rearm_hooks(self, reason: str = "resume") -> bool:
-        """Reinstall both global hooks on their owning message-loop thread."""
+    def _rearm_hooks(
+        self,
+        reason: str = "resume",
+        affected_hooks: object | None = None,
+    ) -> bool:
+        """Reinstall affected global hooks on their owning message-loop thread."""
         if not hasattr(self, "_rearm_posted"):
             self._rearm_posted = threading.Event()
         with self._rearm_lock:
@@ -493,6 +511,13 @@ class QwasdaEngine:
                 self._rearm_posted.clear()
                 return False
             logger = logging.getLogger("qwasda.engine")
+            if isinstance(affected_hooks, str):
+                affected = {affected_hooks}
+            else:
+                affected = set(affected_hooks or ("keyboard", "mouse"))
+            affected &= {"keyboard", "mouse"}
+            if not affected:
+                affected = {"keyboard", "mouse"}
             self.worker.increment_seq() if self.worker else None
             self.phrase_buffer.clear()
             self.typed_scans.clear()
@@ -501,12 +526,14 @@ class QwasdaEngine:
                 self.worker.clear_pending()
                 self.worker.clear_autocorrect_undo()
             self.kb_hook.reset_runtime_state()
-            self.mouse_hook.uninstall()
-            self.kb_hook.uninstall()
+            if "mouse" in affected:
+                self.mouse_hook.uninstall()
+            if "keyboard" in affected:
+                self.kb_hook.uninstall()
             attempts: list[dict[str, object]] = []
             for attempt in range(1, 4):
-                kb_ok = self.kb_hook.install(self._hook_hinst)
-                mouse_ok = kb_ok and self.mouse_hook.install(self._hook_hinst)
+                kb_ok = "keyboard" not in affected or self.kb_hook.install(self._hook_hinst)
+                mouse_ok = "mouse" not in affected or self.mouse_hook.install(self._hook_hinst)
                 attempts.append(
                     {
                         "attempt": attempt,
@@ -517,23 +544,37 @@ class QwasdaEngine:
                     }
                 )
                 if kb_ok and mouse_ok:
+                    generations = {
+                        "keyboard": getattr(self.kb_hook, "_install_generation", None),
+                        "mouse": getattr(self.mouse_hook, "_install_generation", None),
+                    }
                     logger.info(
-                        "Hooks rearmed",
+                        "Hooks rearmed after liveness recovery" if reason == "liveness" else "Hooks rearmed",
                         extra={
                             "reason": reason,
+                            "affected_hooks": tuple(sorted(affected)),
                             "attempt": attempt,
-                            "generation": self.kb_hook._install_generation,
+                            "generations": generations,
                             "attempts": attempts,
                         },
                     )
+                    hook_health_check = getattr(self, "_hook_health_check", None)
+                    if hook_health_check is not None:
+                        hook_health_check.mark_rearm_success(tuple(sorted(affected)))
                     self._rearm_posted.clear()
                     return True
-                self.mouse_hook.uninstall()
-                self.kb_hook.uninstall()
+                if "mouse" in affected:
+                    self.mouse_hook.uninstall()
+                if "keyboard" in affected:
+                    self.kb_hook.uninstall()
                 time.sleep(0.05 * attempt)
             logger.error(
                 "Failed to rearm hooks",
-                extra={"reason": reason, "attempts": attempts},
+                extra={
+                    "reason": reason,
+                    "affected_hooks": tuple(sorted(affected)),
+                    "attempts": attempts,
+                },
             )
             if self.tray:
                 self.tray.notify("Qwasda не змогла відновити input hooks", "Qwasda")

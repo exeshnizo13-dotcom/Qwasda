@@ -36,7 +36,7 @@ def run(*args: str, capture_output: bool = False) -> subprocess.CompletedProcess
 
 def main() -> int:
     version = __version__
-    if version != "1.5.0":
+    if version != "1.5.1":
         raise SystemExit(f"Unexpected release version: {version}")
     ARTIFACTS.mkdir(exist_ok=True)
     for path in ARTIFACTS.glob("Qwasda-*"):

@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.5.1] - 2026-10-03
+
+### Виправлено
+
+- Зроблено консервативнішим health monitoring low-level keyboard/mouse hooks: додано реальний stale duration, per-hook liveness, generation reset і post-rearm cooldown, щоб transient telemetry gaps не запускали повторний recovery.
+- Recovery тепер перевстановлює лише проблемний hook, pair — лише за справжньої pair-level підозри; registration failure і liveness suspicion розділено в diagnostics та notification policy.
+- Initial mouse-hook installation failure тепер явно обробляється.
+
 ## [1.5.0] - 2026-07-28
 
 ### Виправлено

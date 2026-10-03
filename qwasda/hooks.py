@@ -970,9 +970,10 @@ class KeyboardHook:
             "callback_seen": self._callback_seen,
             "callback_count": self._callback_count,
             "install_last_error": self._install_last_error,
+            "last_event_monotonic": self._last_event_time if self._callback_seen else None,
             "last_event_age": (
                 round(time.monotonic() - self._last_event_time, 1)
-                if self._last_event_time
+                if self._callback_seen and self._last_event_time
                 else None
             ),
         }
@@ -1289,9 +1290,10 @@ class MouseHook:
             "callback_seen": self._callback_seen,
             "callback_count": self._callback_count,
             "install_last_error": self._install_last_error,
+            "last_event_monotonic": self._last_event_time if self._callback_seen else None,
             "last_event_age": (
                 round(time.monotonic() - self._last_event_time, 1)
-                if self._last_event_time
+                if self._callback_seen and self._last_event_time
                 else None
             ),
         }

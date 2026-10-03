@@ -11,6 +11,7 @@ Provides:
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import os
 import threading
@@ -428,26 +429,139 @@ class DictionaryHealthCheck(HealthCheck):
 
 
 class HookHealthCheck(HealthCheck):
-    """Check keyboard/mouse hooks are active."""
+    """Check keyboard/mouse hooks are active without overreacting to sparse input."""
+
+    DEFAULT_STALE_AFTER = 25.0
+    DEFAULT_RECOVERY_COOLDOWN = 45.0
 
     def __init__(
         self,
         kb_hook: Any,
         mouse_hook: Any,
         interval: float = 2.0,
-        on_stale: Callable[[], None] | None = None,
+        on_stale: Callable[..., None] | None = None,
         on_healthy: Callable[[], None] | None = None,
+        stale_after: float = DEFAULT_STALE_AFTER,
+        recovery_cooldown: float = DEFAULT_RECOVERY_COOLDOWN,
     ):
         super().__init__("hooks", interval)
         self.kb_hook = kb_hook
         self.mouse_hook = mouse_hook
         self.on_stale = on_stale
         self.on_healthy = on_healthy
+        self.stale_after = stale_after
+        self.recovery_cooldown = recovery_cooldown
         self._last_system_tick: int | None = None
-        self._last_hook_ticks: tuple[int | None, int | None] | None = None
-        self._stale_samples = 0
-        self._stale_notified = False
-        self._stale_window_started: float | None = None
+        self._recovery_cooldown_until = 0.0
+        self._hook_state: dict[str, dict[str, Any]] = {
+            "keyboard": self._new_hook_state(),
+            "mouse": self._new_hook_state(),
+        }
+
+    @staticmethod
+    def _new_hook_state() -> dict[str, Any]:
+        return {
+            "generation": None,
+            "callback_count": None,
+            "last_event_monotonic": None,
+            "stale_window_started": None,
+            "stale_notified": False,
+            "registration_notified": False,
+        }
+
+    def mark_rearm_success(self, affected_hooks: tuple[str, ...] | None = None) -> None:
+        """Discard old evidence after a successful install and start cooldown."""
+        affected = affected_hooks or ("keyboard", "mouse")
+        for name in affected:
+            if name in self._hook_state:
+                self._hook_state[name] = self._new_hook_state()
+        self._last_system_tick = None
+        self._recovery_cooldown_until = time.monotonic() + self.recovery_cooldown
+
+    @staticmethod
+    def _callback_accepts_request(callback: Callable[..., None], request: Any) -> bool:
+        try:
+            inspect.signature(callback).bind(request)
+        except (TypeError, ValueError):
+            return False
+        return True
+
+    def _notify_stale(self, request: Any) -> None:
+        if self.on_stale is None:
+            return
+        # Keep compatibility with existing zero-argument integrations while
+        # allowing the engine to recover only the affected component.
+        if self._callback_accepts_request(self.on_stale, request):
+            self.on_stale(request)  # type: ignore[call-arg]
+        else:
+            self.on_stale()
+
+    def _update_hook_state(
+        self,
+        name: str,
+        snapshot: dict[str, Any],
+        now: float,
+        system_changed: bool,
+    ) -> tuple[bool, bool]:
+        state = self._hook_state[name]
+        generation = snapshot.get("generation")
+        callback_count = snapshot.get("callback_count")
+        callback_seen = bool(snapshot.get("callback_seen", True))
+        registered = bool(snapshot.get("registered", False))
+        reported_event_time = snapshot.get("last_event_monotonic")
+        generation_changed = state["generation"] is not None and generation != state["generation"]
+
+        # An install starts a new telemetry generation.  Do not compare it to
+        # the old generation, and never call a hook stale before its first
+        # callback has arrived.
+        if state["generation"] is None or generation_changed:
+            state.update(self._new_hook_state())
+            state["generation"] = generation
+            state["callback_count"] = callback_count
+            if callback_seen:
+                state["last_event_monotonic"] = reported_event_time or now
+            return False, generation_changed
+
+        callback_changed = (
+            callback_count is not None
+            and state["callback_count"] is not None
+            and callback_count != state["callback_count"]
+        )
+        event_time_changed = (
+            reported_event_time is not None
+            and state["last_event_monotonic"] is not None
+            and reported_event_time != state["last_event_monotonic"]
+        )
+        if callback_changed or event_time_changed:
+            state["last_event_monotonic"] = reported_event_time or now
+            state["stale_window_started"] = None
+            state["stale_notified"] = False
+            state["registration_notified"] = False
+        elif state["last_event_monotonic"] is None and callback_seen:
+            # Compatibility with lightweight hook doubles that expose only
+            # callback_seen/callback_count telemetry.
+            state["last_event_monotonic"] = now
+
+        state["callback_count"] = callback_count
+        state["generation"] = generation
+
+        if not registered:
+            state["stale_window_started"] = None
+            return False, False
+        if not callback_seen:
+            state["stale_window_started"] = None
+            state["stale_notified"] = False
+            return False, False
+        last_event = state["last_event_monotonic"]
+        if not system_changed or last_event is None:
+            return False, False
+
+        event_age = now - last_event
+        if event_age < self.stale_after:
+            return False, False
+        if state["stale_window_started"] is None:
+            state["stale_window_started"] = now - event_age
+        return True, False
 
     def check(self) -> ComponentHealth:
         # Handle case where hooks aren't fully initialized yet
@@ -461,6 +575,9 @@ class HookHealthCheck(HealthCheck):
                 snapshot = getattr(self.kb_hook, "health_snapshot", None)
                 if callable(snapshot):
                     metadata["keyboard"] = snapshot()
+                    metadata["keyboard"]["registered"] = bool(
+                        metadata["keyboard"].get("registered", kb_ok)
+                    ) and kb_ok
             except AttributeError:
                 kb_ok = False
 
@@ -470,83 +587,111 @@ class HookHealthCheck(HealthCheck):
                 snapshot = getattr(self.mouse_hook, "health_snapshot", None)
                 if callable(snapshot):
                     metadata["mouse"] = snapshot()
+                    metadata["mouse"]["registered"] = bool(
+                        metadata["mouse"].get("registered", mouse_ok)
+                    ) and mouse_ok
             except AttributeError:
                 mouse_ok = False
 
         # A hook handle can remain non-null after Windows silently removes a
-        # low-level hook.  Compare independent session input telemetry with
-        # callback timestamps.  Games and thermal throttling can delay hook
-        # delivery, so require three distinct input advances in a ten-second
-        # window before attempting recovery.
+        # low-level hook.  Use the system tick only as evidence that input is
+        # continuing; the actual stale duration comes from each hook's real
+        # callback monotonic timestamp.  This avoids treating a few unrelated
+        # input advances as proof that both low-level hooks are dead.
         if "keyboard" in metadata and "mouse" in metadata:
             system_tick = get_last_input_tick()
             kb_snapshot = metadata["keyboard"]
             mouse_snapshot = metadata["mouse"]
-            hook_ticks = (
-                kb_snapshot.get("last_event_tick"),
-                mouse_snapshot.get("last_event_tick"),
+            system_changed = (
+                system_tick is not None
+                and self._last_system_tick is not None
+                and system_tick != self._last_system_tick
             )
-            # Do not call an idle hook stale before it has observed its first
-            # real callback after installation.  A newly installed low-level
-            # hook legitimately has a null event timestamp while the other
-            # input device may already be active.
-            callbacks_seen = (
-                bool(kb_snapshot.get("callback_seen", True)),
-                bool(mouse_snapshot.get("callback_seen", True)),
-            )
-            generations = (
-                kb_snapshot.get("generation"),
-                mouse_snapshot.get("generation"),
-            )
-            hook_changed = self._last_hook_ticks is not None and hook_ticks != self._last_hook_ticks
-            system_changed = self._last_system_tick is not None and system_tick != self._last_system_tick
-            if hook_changed:
-                self._stale_samples = 0
-                self._stale_notified = False
-                self._stale_window_started = None
-                if self.on_healthy and hook_changed:
-                    self.on_healthy()
-            elif system_changed and system_tick is not None and all(callbacks_seen):
-                now = time.monotonic()
-                if self._stale_window_started is None or now - self._stale_window_started > 10.0:
-                    self._stale_window_started = now
-                    self._stale_samples = 0
-                self._stale_samples += 1
-            if self._stale_samples >= 3:
-                metadata["liveness"] = "stale"
-                if not self._stale_notified and self.on_stale:
-                    self._stale_notified = True
+            now = time.monotonic()
+            stale_components: list[str] = []
+            registration_failures: list[str] = []
+            for name, snapshot in (("keyboard", kb_snapshot), ("mouse", mouse_snapshot)):
+                stale, _ = self._update_hook_state(name, snapshot, now, system_changed)
+                if not snapshot.get("registered", False):
+                    registration_failures.append(name)
+                elif stale:
+                    stale_components.append(name)
+
+            cooldown_active = now < self._recovery_cooldown_until
+            metadata["cooldown_active"] = cooldown_active
+            metadata["stale_duration"] = {
+                name: round(
+                    now - (self._hook_state[name]["last_event_monotonic"] or now),
+                    1,
+                )
+                for name in ("keyboard", "mouse")
+            }
+            if registration_failures:
+                metadata["liveness"] = "registration_failure"
+                metadata["decision"] = "wait" if cooldown_active else "rearm_" + registration_failures[0]
+                if not cooldown_active:
+                    request = {
+                        "reason": "registration_failure",
+                        "affected_hooks": tuple(registration_failures),
+                        "decision": metadata["decision"],
+                        "diagnostics": metadata,
+                    }
+                    if self.on_stale and not any(
+                        self._hook_state[name]["registration_notified"] for name in registration_failures
+                    ):
+                        for name in registration_failures:
+                            self._hook_state[name]["registration_notified"] = True
+                        self._notify_stale(request)
+            elif stale_components and not cooldown_active:
+                affected = tuple(stale_components)
+                decision = "rearm_pair" if len(affected) == 2 else f"rearm_{affected[0]}"
+                metadata["liveness"] = "suspicious"
+                metadata["decision"] = decision
+                request = {
+                    "reason": "liveness",
+                    "affected_hooks": affected,
+                    "decision": decision,
+                    "diagnostics": metadata,
+                }
+                notify_components = tuple(
+                    name for name in affected if not self._hook_state[name]["stale_notified"]
+                )
+                if notify_components:
                     logging.getLogger("qwasda.health").warning(
                         "Hook liveness incident detected",
                         extra={
                             "system_tick": system_tick,
-                            "hook_ticks": hook_ticks,
-                            "generations": generations,
-                            "keyboard_callbacks": kb_snapshot.get("callback_count"),
-                            "mouse_callbacks": mouse_snapshot.get("callback_count"),
-                            "keyboard_registered": kb_snapshot.get("registered"),
-                            "mouse_registered": mouse_snapshot.get("registered"),
-                            "stale_samples": self._stale_samples,
-                            "window_seconds": round(
-                                time.monotonic() - (self._stale_window_started or time.monotonic()), 1
-                            ),
+                            "keyboard": kb_snapshot,
+                            "mouse": mouse_snapshot,
+                            "stale_duration": metadata["stale_duration"],
+                            "cooldown_active": cooldown_active,
+                            "decision": decision,
                         },
                     )
-                    self.on_stale()
-                liveness_status = HealthStatus.UNHEALTHY
+                    for name in notify_components:
+                        self._hook_state[name]["stale_notified"] = True
+                    if self.on_stale:
+                        self._notify_stale({**request, "affected_hooks": notify_components})
+            elif stale_components:
+                metadata["liveness"] = "suspicious"
+                metadata["decision"] = "wait"
+            else:
+                metadata["liveness"] = "healthy"
+                metadata["decision"] = "wait"
+            if stale_components or registration_failures:
+                liveness_status = HealthStatus.DEGRADED
             else:
                 liveness_status = HealthStatus.HEALTHY
             self._last_system_tick = system_tick
-            self._last_hook_ticks = hook_ticks
         else:
             liveness_status = HealthStatus.HEALTHY
 
-        if liveness_status is HealthStatus.UNHEALTHY:
+        if liveness_status is HealthStatus.DEGRADED:
             return ComponentHealth(
                 name=self.name,
-                status=HealthStatus.UNHEALTHY,
+                status=HealthStatus.DEGRADED,
                 last_check=time.time(),
-                message="Hook callbacks stopped while session input continued",
+                message="Hook liveness requires observation or recovery",
                 metadata=metadata,
             )
         if kb_ok and mouse_ok:
