@@ -433,6 +433,11 @@ def test_autocorrect_single_random_letter_untouched(dicts):
     assert _autocorrect_target(scans("h"), LANG_ENGLISH) == (None, None)
 
 
+def test_learned_single_letter_does_not_force_latin_label(dicts, learned):
+    learned[1].add("д")
+    assert _autocorrect_target(scans("l", caps=[True]), LANG_ENGLISH) == (None, None)
+
+
 def test_autocorrect_single_valid_uk_letter_untouched(dicts):
     # «я» набране в UK (клавіша «z») — валідне укр. однолітерне, лишити.
     assert _autocorrect_target(scans("z"), LANG_UKRAINIAN) == (None, None)
@@ -860,16 +865,16 @@ class TestCaretGuard:
         guard.on_nav()
         assert guard.suppressed is True
 
-    def test_on_focus_change_clears_suppressed(self):
-        """Зміна вікна скидає прапорець."""
+    def test_on_focus_change_keeps_unknown_caret_suppressed(self):
+        """Новий фокус не доводить, що поле порожнє."""
         guard = CaretGuard()
         guard.on_nav()
         assert guard.suppressed is True
         guard.on_focus_change()
-        assert guard.suppressed is False
+        assert guard.suppressed is True
 
-    def test_focus_change_clears_even_without_nav(self):
-        """Зміна вікна — це все одно нап, теоретично без попередньої."""
+    def test_focus_change_suppresses_even_without_nav(self):
+        """Потрібно перевірити реальний контекст перед першою корекцією."""
         guard = CaretGuard()
         guard.on_focus_change()
-        assert guard.suppressed is False
+        assert guard.suppressed is True

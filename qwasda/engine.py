@@ -72,24 +72,25 @@ from .learning import LearningManager
 from .logging_config import get_logger, initialize_logging, shutdown_logging
 from .settings_ui import SettingsWindow
 from .single_instance import ShutdownSignal, SingleInstance
-from .startup import migrate_legacy_startup
-from .startup import repair_stale_registration, set_enabled as set_startup_enabled
+from .startup import migrate_legacy_startup, repair_stale_registration
+from .startup import set_enabled as set_startup_enabled
 from .statistics import StatisticsManager
 from .tray import TrayIcon
 from .updater import UpdateChannel, UpdateManager, UpdateSnapshot
 from .win32 import (
     MODIFIER_VKS,
     NAV_CLEAR_VKS,
+    PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND,
     VK_BACK,
     VK_CAPITAL,
     VK_SHIFT,
-    WM_HOTKEY,
+    WM_APP_COMMIT_CORRECTION,
     WM_APP_REARM_HOOKS,
+    WM_HOTKEY,
     WM_QUIT,
-    PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND,
-    SuspendResumeRegistration,
     WORD_BREAK_VKS,
+    SuspendResumeRegistration,
     any_modifier_down,
     get_foreground_layout,
     kernel32,
@@ -411,6 +412,10 @@ class QwasdaEngine:
                 break
             if msg.message == WM_HOTKEY:
                 self._handle_hotkey(int(msg.wParam))
+                continue
+            if msg.message == WM_APP_COMMIT_CORRECTION:
+                if self.worker:
+                    self.worker.commit_pending()
                 continue
             if msg.message == WM_APP_REARM_HOOKS:
                 if int(msg.wParam) == 0:
@@ -1002,18 +1007,8 @@ class QwasdaEngine:
             return
         action = self.hotkeys.action_for_id(hotkey_id)
         if action == HotkeyAction.MANUAL_CONVERSION:
-            if self._enabled.is_set():
-                self.worker.enqueue(
-                    CorrectionTask(
-                        scans=[],
-                        layout=0,
-                        sep_vk=0,
-                        sep_shifted=False,
-                        seq=0,
-                        is_manual=True,
-                        phrase=self.phrase_buffer.copy(),
-                    )
-                )
+            if self._enabled.is_set() and self.kb_hook:
+                self.worker.enqueue(self.kb_hook.manual_task())
         elif action == HotkeyAction.TOGGLE_ENABLED:
             self._toggle_enabled()
         elif action == HotkeyAction.TOGGLE_AUTOCORRECT:

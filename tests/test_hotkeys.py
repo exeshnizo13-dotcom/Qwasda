@@ -9,6 +9,7 @@ import pytest
 
 from qwasda.config import Config, ConfigManager
 from qwasda.engine import QwasdaEngine
+from qwasda.hooks import CorrectionTask
 from qwasda.hotkeys import (
     MOD_CONTROL,
     HotkeyAction,
@@ -115,6 +116,10 @@ def test_engine_dispatches_registered_manual_hotkey() -> None:
     app.worker._correcting = False
     app.phrase_buffer = MagicMock()
     app.phrase_buffer.copy.return_value = [("w", [(30, False)])]
+    app.kb_hook = MagicMock()
+    app.kb_hook.manual_task.return_value = CorrectionTask(
+        [], 0x0409, 0, False, 17, is_manual=True, phrase=[("w", [(30, False)])]
+    )
     app.hotkeys = manager
 
     app._handle_hotkey(0x5101)
@@ -122,6 +127,8 @@ def test_engine_dispatches_registered_manual_hotkey() -> None:
     task = app.worker.enqueue.call_args.args[0]
     assert task.is_manual is True
     assert task.phrase == [("w", [(30, False)])]
+    assert task.seq == 17
+    app.kb_hook.manual_task.assert_called_once_with()
 
 
 def test_close_unregisters_all_chords() -> None:

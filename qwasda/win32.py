@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
-from ctypes import wintypes
 from collections.abc import Callable
+from ctypes import wintypes
+from dataclasses import dataclass
 
 # =============================================================================
 # Virtual Key Codes
@@ -57,6 +58,7 @@ WM_HOTKEY = 0x0312
 WM_POWERBROADCAST = 0x0218
 WM_APP = 0x8000
 WM_APP_REARM_HOOKS = WM_APP + 0x51
+WM_APP_COMMIT_CORRECTION = WM_APP + 0x52
 WM_INPUTLANGCHANGEREQUEST = 0x0050
 
 WM_LBUTTONDOWN = 0x0201
@@ -281,6 +283,14 @@ user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
 user32.GetGUIThreadInfo.restype = wintypes.BOOL
 user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, ctypes.c_void_p]
 
+user32.SendMessageTimeoutW.restype = LRESULT
+user32.SendMessageTimeoutW.argtypes = [
+    wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+    wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+]
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+
 user32.GetKeyboardLayoutList.restype = ctypes.c_int
 user32.GetKeyboardLayoutList.argtypes = [ctypes.c_int, ctypes.c_void_p]
 user32.GetLastInputInfo.restype = wintypes.BOOL
@@ -431,6 +441,62 @@ def get_last_input_tick() -> int | None:
     return int(info.dwTime)
 
 
+@dataclass(frozen=True)
+class InputContext:
+    foreground: int
+    focus: int
+    text: str | None = None
+    start: int | None = None
+    end: int | None = None
+
+    @property
+    def identity(self) -> tuple[int, int]:
+        return self.foreground, self.focus
+
+
+def get_input_context(read_text: bool = False) -> InputContext | None:
+    """Read focus identity and, for native Edit controls, text and selection.
+
+    Unknown controls never masquerade as empty fields. Bounded synchronous
+    messages avoid hanging the hook on an unresponsive application.
+    """
+    hwnd = user32.GetForegroundWindow()
+    gui = GUITHREADINFO()
+    gui.cbSize = ctypes.sizeof(gui)
+    tid = user32.GetWindowThreadProcessId(hwnd, None)
+    if not hwnd or not user32.GetGUIThreadInfo(tid, ctypes.byref(gui)) or not gui.hwndFocus:
+        return None
+    focus = gui.hwndFocus
+    context = InputContext(int(hwnd), int(focus))
+    name = fg_class(focus).lower()
+    if not read_text or not (name == "edit" or name.startswith("richedit")):
+        return context
+    # Password controls must never contribute text to the conversion history.
+    if user32.GetWindowLongW(focus, -16) & 0x20:  # GWL_STYLE / ES_PASSWORD
+        return context
+
+    def message(msg: int, wp: int = 0, lp: int = 0) -> int | None:
+        result = ctypes.c_size_t()
+        if not user32.SendMessageTimeoutW(focus, msg, wp, lp, 0x0002, 10, ctypes.byref(result)):
+            return None
+        return result.value
+
+    length = message(0x000E)  # WM_GETTEXTLENGTH
+    if length is None or length > 65536:
+        return context
+    buf = ctypes.create_unicode_buffer(length + 1)
+    count = message(0x000D, length + 1, ctypes.addressof(buf))  # WM_GETTEXT
+    start, end = wintypes.DWORD(), wintypes.DWORD()
+    selection = message(0x00B0, ctypes.addressof(start), ctypes.addressof(end))  # EM_GETSEL
+    if count != length or selection is None or max(start.value, end.value) > length:
+        return context
+    # Edit offsets count UTF-16 units, whereas Python indexes code points.
+    raw = buf.value.encode("utf-16-le")
+    a = len(raw[:start.value * 2].decode("utf-16-le", errors="surrogatepass"))
+    b = len(raw[:end.value * 2].decode("utf-16-le", errors="surrogatepass"))
+    return InputContext(int(hwnd), int(focus), buf.value, a, b)
+
+
 def set_foreground_layout(lang_id: int) -> None:
     """
     Switch active window's keyboard layout using two methods:
@@ -519,3 +585,26 @@ def send_unicode_string(text: str) -> None:
         evts.append(make_key_input(scan=code, flags=0x0004 | 0x0002))  # UNICODE up
     arr = (INPUT * len(evts))(*evts)
     user32.SendInput(len(evts), ctypes.byref(arr), ctypes.sizeof(INPUT))
+
+
+def send_replacement(strip_len: int, text: str, separator: tuple[int, bool] = (0, False)) -> None:
+    """Delete and insert in one SendInput array, without interleaved user input."""
+    evts = []
+    for _ in range(strip_len):
+        evts.extend((make_key_input(vk=VK_BACK), make_key_input(vk=VK_BACK, flags=2)))
+    encoded = text.encode("utf-16-le")
+    for offset in range(0, len(encoded), 2):
+        code = int.from_bytes(encoded[offset:offset + 2], "little")
+        evts.extend((make_key_input(scan=code, flags=4), make_key_input(scan=code, flags=6)))
+    vk, shifted = separator
+    if vk:
+        if shifted:
+            evts.append(make_key_input(vk=VK_SHIFT))
+        evts.extend((make_key_input(vk=vk), make_key_input(vk=vk, flags=2)))
+        if shifted:
+            evts.append(make_key_input(vk=VK_SHIFT, flags=2))
+    if evts:
+        arr = (INPUT * len(evts))(*evts)
+        sent = user32.SendInput(len(evts), ctypes.byref(arr), ctypes.sizeof(INPUT))
+        if sent != len(evts):
+            raise OSError("SendInput did not insert the complete replacement")

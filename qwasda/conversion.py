@@ -315,12 +315,14 @@ def autocorrect_target(
         if layout == LANG_UKRAINIAN:
             if ukr_l in learning.block_uk or ukr_l in UK_SINGLE_WORDS:
                 return None, None
-            if eng_l in EN_SINGLE_WORDS or eng_l in learning.force_en:
+            if eng_l in EN_SINGLE_WORDS:
                 return eng, LANG_ENGLISH
         else:
             if eng_l in learning.block_en or eng_l in EN_SINGLE_WORDS:
                 return None, None
-            if ukr_l in UK_SINGLE_WORDS or ukr_l in learning.force_uk:
+            # Learned single-letter targets are usually labels/initials in
+            # mixed text, not evidence that a Latin letter is a whole word.
+            if ukr_l in UK_SINGLE_WORDS:
                 return ukr, LANG_UKRAINIAN
         return None, None
 
@@ -474,6 +476,16 @@ def manual_phrase_suffix(
     ]
     if not word_indexes:
         return []
+
+    # Every trailing token lies between the selected word and the caret.
+    # Omitting punctuation/Tab but backspacing the word length deletes the
+    # wrong range. These boundaries cannot safely be replayed by this helper.
+    for tok in phrase[word_indexes[-1] + 1:]:
+        if tok[0] != "s":
+            return []
+        value = tok[1]
+        if (value[0] if isinstance(value, tuple) else value) != 0x20:
+            return []
 
     start = word_indexes[-1]
     target = LANG_ENGLISH if layout == LANG_UKRAINIAN else LANG_UKRAINIAN

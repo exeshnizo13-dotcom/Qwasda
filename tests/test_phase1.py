@@ -8,6 +8,507 @@ import threading
 import time
 from unittest.mock import MagicMock
 
+import pytest
+
+
+class _Editor:
+    """An editor receiving both physical hook input and injected replacements."""
+
+    def __init__(self, monkeypatch, text="", force_uk=()):
+        import ctypes
+
+        from qwasda import hooks
+        from qwasda.conversion import SCAN_ENG, scans_to_eng, scans_to_ukr
+        from qwasda.win32 import LANG_ENGLISH
+
+        self.ctypes = ctypes
+        self.hooks = hooks
+        self.text = text
+        self.caret = len(text)
+        self.layout = LANG_ENGLISH
+        self.shifted = False
+        self.tasks = []
+        self.scan_by_char = {ch: scan for scan, ch in SCAN_ENG.items()}
+        self.read = {LANG_ENGLISH: scans_to_eng, 0x0422: scans_to_ukr}
+        self.worker = hooks.CorrectionWorker(
+            MagicMock(
+                dicts_loaded=True,
+                contains_en=lambda word: word in {"size", "hello"},
+                contains_uk=lambda word: word in {"привіт", "час", "не"},
+            ),
+            MagicMock(block_en=set(), block_uk=set(), block_ru=set(),
+                      force_en=set(), force_uk=set(force_uk)),
+            MagicMock(min_autocorrect_len=2, min_en_to_uk=2, learning_enabled=True,
+                      ru_to_uk_enabled=True, auto_correct_enabled=True, double_tap_window=0.4),
+            lambda force: self.layout,
+        )
+        self.worker.enqueue = self.tasks.append
+        enabled = threading.Event()
+        enabled.set()
+        self.hook = hooks.KeyboardHook(self.worker, hooks.PhraseBuffer(), hooks.CaretGuard(),
+                                       hooks.DoubleTapDetector(), self.worker.config, enabled,
+                                       lambda force: self.layout)
+        self.mouse = hooks.MouseHook(self.hook.phrase_buffer, self.worker, self.hook,
+                                     self.hook.caret_guard)
+        monkeypatch.setattr(self.hook, "_foreground_changed", lambda: False)
+        monkeypatch.setattr(hooks, "_call_next_hook", lambda *args: 0)
+        monkeypatch.setattr(hooks.user32, "GetKeyState", lambda vk: 0x8000 if self.shifted and vk == 0x10 else 0)
+        monkeypatch.setattr(hooks, "time", MagicMock(time=time.time, monotonic=time.monotonic, sleep=lambda _: None))
+        monkeypatch.setattr(hooks, "send_unicode_string", self.insert)
+        monkeypatch.setattr(hooks, "set_foreground_layout", self.set_layout)
+        monkeypatch.setattr(hooks, "send_key", self.inject_key)
+        monkeypatch.setattr(hooks, "send_key_shifted", lambda vk, shift: self.inject_key(vk))
+        monkeypatch.setattr(hooks, "get_input_context", self.context)
+        monkeypatch.setattr(hooks, "send_replacement", self.replace)
+        monkeypatch.setattr(self.worker, "_dispatch_commit", lambda commit: commit())
+
+    def context(self, read_text=False):
+        from qwasda.win32 import InputContext
+        return InputContext(1, 2, self.text if read_text else None,
+                            self.caret if read_text else None, self.caret if read_text else None)
+
+    def replace(self, count, text, separator=(0, False)):
+        self.backspaces(count)
+        self.insert(text)
+        if separator[0]:
+            self.inject_key(separator[0])
+
+    def set_layout(self, layout):
+        self.layout = layout
+
+    def insert(self, text):
+        self.text = self.text[:self.caret] + text + self.text[self.caret:]
+        self.caret += len(text)
+
+    def backspaces(self, count):
+        start = max(0, self.caret - count)
+        self.text = self.text[:start] + self.text[self.caret:]
+        self.caret = start
+
+    def inject_key(self, vk):
+        self.insert({0x20: " ", 0x0D: "\n", 0x09: "\t"}.get(vk, ""))
+
+    def key(self, vk, scan=0, shifted=False, up=False):
+        from qwasda.win32 import KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP
+        self.shifted = shifted
+        event = KBDLLHOOKSTRUCT(vkCode=vk, scanCode=scan, flags=0, time=0)
+        handled = self.hook._hook_proc(0, WM_KEYUP if up else WM_KEYDOWN,
+                                       self.ctypes.addressof(event))
+        if up or handled == 1:
+            return
+        if vk == 0x08:
+            self.backspaces(1)
+        elif vk == 0x24:
+            self.caret = 0
+        elif vk == 0x23:
+            self.caret = len(self.text)
+        elif vk == 0x25:
+            self.caret = max(0, self.caret - 1)
+        elif vk == 0x27:
+            self.caret = min(len(self.text), self.caret + 1)
+        elif scan in self.hooks.LETTER_SCANS:
+            self.insert(self.read[self.layout]([(scan, shifted)]))
+        else:
+            self.inject_key(vk)
+
+    def type(self, text):
+        for ch in text:
+            if ch == " ":
+                self.key(0x20)
+            else:
+                self.key(ord(ch.upper()), self.scan_by_char[ch.lower()], ch.isupper())
+
+    def double_ctrl(self):
+        for _ in range(2):
+            self.key(0xA2)
+            self.key(0xA2, up=True)
+
+    def drain(self):
+        while self.tasks:
+            task = self.tasks.pop(0)
+            try:
+                (self.worker._do_manual if task.is_manual else self.worker._do_auto)(task)
+            except self.hooks._StaleReplacement:
+                self.worker.clear_pending()
+                self.worker.clear_autocorrect_undo()
+            finally:
+                self.worker._correcting = False
+
+
+@pytest.fixture
+def editor(monkeypatch):
+    instances = []
+    def create(*args, **kwargs):
+        result = _Editor(monkeypatch, *args, **kwargs)
+        instances.append(result)
+        return result
+    yield create
+    for instance in instances:
+        instance.worker.shutdown()
+
+
+def test_editor_learned_single_letter_does_not_corrupt_size_label(editor):
+    ed = editor(force_uk={"д"})
+    ed.type("size L ")
+    ed.drain()
+    assert ed.text == "size L "
+
+
+def test_editor_manual_clears_old_word_before_continuation(editor):
+    ed = editor()
+    ed.type("size L")
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "size Д"
+    ed.type("e ")
+    ed.drain()
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text.startswith("size Д")
+
+
+def test_editor_click_fragment_is_not_a_whole_word(editor):
+    ed = editor("prefix")
+    ed.mouse._reset_input_context()
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "prefixghbdsn "
+
+
+def test_editor_manual_stale_task_does_not_delete_new_text(editor):
+    ed = editor()
+    ed.type("size L")
+    ed.double_ctrl()
+    ed.type("x")
+    ed.drain()
+    assert ed.text == "size Lx"
+
+
+def test_editor_physical_typing_during_worker_is_tracked(editor):
+    ed = editor()
+    ed.type("size ")
+    ed.worker._correcting = True
+    ed.type("L")
+    ed.worker._correcting = False
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "size Д"
+
+
+def test_editor_auto_then_double_ctrl_and_undo_do_not_rewrite_prefix(editor):
+    ed = editor("size ")
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "size привіт "
+    assert ed.hook.phrase_buffer.copy() == []
+    assert ed.hook._typed_scans == []
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "size ghbdsn "
+    assert ed.layout == 0x0409
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "size ghbdsn "
+    ed.type("e")
+    assert ed.text == "size ghbdsn e"
+
+
+def test_editor_manual_undo_then_typing_uses_restored_layout(editor):
+    ed = editor()
+    ed.type("size L")
+    ed.double_ctrl()
+    ed.drain()
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "size L"
+    assert ed.layout == 0x0409
+    ed.type("e")
+    assert ed.text == "size Le"
+
+
+@pytest.mark.parametrize("position", [0, 3, 6])
+def test_editor_manual_fragment_preserves_both_neighbors(editor, position):
+    ed = editor("prefix suffix")
+    ed.mouse._reset_input_context()
+    ed.caret = position
+    ed.type("ghbdsn")
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "prefix"[:position] + "привіт" + "prefix"[position:] + " suffix"
+
+
+@pytest.mark.parametrize("navigation", [0x24, 0x23, 0x25, 0x27])
+def test_editor_navigation_fragment_is_not_autocorrected(editor, navigation):
+    ed = editor("prefix")
+    ed.caret = 3
+    ed.key(navigation)
+    position = ed.caret
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "prefix"[:position] + "ghbdsn " + "prefix"[position:]
+
+
+def test_editor_backspace_across_boundary_does_not_correct_suffix(editor):
+    ed = editor()
+    ed.type("prefix ")
+    ed.key(0x08)
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "prefixghbdsn "
+
+
+def test_editor_click_empty_field_preserves_first_word_autocorrection(editor):
+    ed = editor()
+    ed.mouse._reset_input_context()
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "привіт "
+
+
+def test_editor_several_fast_autocorrections_preserve_contiguous_range(editor):
+    ed = editor("size ")
+    ed.type("ghbdsn xfc yt ")
+    ed.drain()
+    assert ed.text == "size привіт час не "
+    ed.type("xfc ")
+    ed.drain()
+    assert ed.text == "size привіт час не час "
+
+
+def test_editor_input_during_layout_activation_cancels_replacement(editor, monkeypatch):
+    ed = editor()
+    ed.type("size L")
+    ed.double_ctrl()
+    def race(layout):
+        ed.type("x")  # The last sequence check must include this physical key.
+        ed.set_layout(layout)
+        monkeypatch.setattr(ed.hooks, "set_foreground_layout", ed.set_layout)
+    monkeypatch.setattr(ed.hooks, "set_foreground_layout", race)
+    ed.drain()
+    assert ed.text == "size Lx"
+    ed.type("e")
+    assert ed.text == "size Lxe"
+
+
+def test_editor_changed_text_without_physical_keys_cancels_replacement(editor):
+    ed = editor()
+    ed.type("size L")
+    ed.double_ctrl()
+    ed.text = "other text"  # An app replaced the content without a key event.
+    ed.caret = len(ed.text)
+    ed.drain()
+    assert ed.text == "other text"
+
+
+def test_editor_old_tasks_cannot_revive_ranges_after_navigation(editor):
+    ed = editor()
+    ed.type("ghbdsn ")
+    ed.key(0x24)
+    ed.type("xfc ")
+    ed.drain()
+    assert ed.text == "xfc ghbdsn "
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_single_latin_word_in_english_context_is_preserved(editor):
+    ed = editor()
+    ed.type("size z ")
+    ed.drain()
+    assert ed.text == "size z "
+
+
+@pytest.mark.parametrize("last", ["L", "hello"])
+def test_editor_pending_batch_preserves_english_tail(editor, last):
+    ed = editor()
+    ed.type("ghbdsn " + last + " ")
+    ed.drain()
+    assert ed.text == "привіт " + last + " "
+    assert ed.layout == 0x0409
+
+
+def test_editor_manual_after_trailing_punctuation_skips_unsafe_range(editor):
+    ed = editor()
+    ed.type("size L")
+    ed.key(0xBF, shifted=True)
+    # The real editor receives punctuation, not an empty mock key.
+    ed.insert("?")
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "size L?"
+
+
+def test_editor_actual_dispatch_runs_commit_on_hook_thread(editor, monkeypatch):
+    ed = editor()
+    from qwasda.hooks import CorrectionWorker
+    ed.worker._commit_thread_id = 123
+    monkeypatch.setattr(ed.worker, "_dispatch_commit", CorrectionWorker._dispatch_commit.__get__(ed.worker))
+    posted = threading.Event()
+    monkeypatch.setattr(ed.hooks.user32, "PostThreadMessageW", lambda *args: posted.set() or True)
+    ed.type("size L")
+    ed.double_ctrl()
+    task = ed.tasks.pop()
+    errors = []
+    def process():
+        try:
+            ed.worker._do_manual(task)
+        except Exception as error:
+            errors.append(error)
+    thread = threading.Thread(target=process)
+    thread.start()
+    assert posted.wait(0.5)
+    ed.worker.commit_pending()
+    thread.join(0.5)
+    assert not thread.is_alive()
+    assert errors == []
+    assert ed.text == "size Д"
+    assert ed.hook.phrase_buffer.copy() == []
+
+
+def test_editor_dispatch_rejects_new_input_before_commit(editor, monkeypatch):
+    ed = editor()
+    from qwasda.hooks import CorrectionWorker
+    ed.worker._commit_thread_id = 123
+    monkeypatch.setattr(ed.worker, "_dispatch_commit", CorrectionWorker._dispatch_commit.__get__(ed.worker))
+    posted = threading.Event()
+    monkeypatch.setattr(ed.hooks.user32, "PostThreadMessageW", lambda *args: posted.set() or True)
+    ed.type("size L")
+    ed.double_ctrl()
+    task = ed.tasks.pop()
+    errors = []
+    def process():
+        try:
+            ed.worker._do_manual(task)
+        except ed.hooks._StaleReplacement:
+            errors.append("stale")
+    thread = threading.Thread(target=process)
+    thread.start()
+    assert posted.wait(0.5)
+    ed.type("x")
+    ed.worker.commit_pending()
+    thread.join(0.5)
+    assert not thread.is_alive()
+    assert errors == ["stale"]
+    assert ed.text == "size Lx"
+
+
+def test_atomic_replacement_is_one_input_array(monkeypatch):
+    import ctypes
+
+    from qwasda import win32
+    calls = []
+    def send_input(count, pointer, size):
+        assert size == ctypes.sizeof(win32.INPUT)
+        events = ctypes.cast(pointer, ctypes.POINTER(win32.INPUT))
+        calls.append([(events[i].union.ki.wVk, events[i].union.ki.wScan,
+                       events[i].union.ki.dwFlags) for i in range(count)])
+        return count
+    monkeypatch.setattr(win32.user32, "SendInput", send_input)
+    win32.send_replacement(2, "Д ")
+    assert calls == [[(8, 0, 0), (8, 0, 2), (8, 0, 0), (8, 0, 2),
+                      (0, ord("Д"), 4), (0, ord("Д"), 6),
+                      (0, ord(" "), 4), (0, ord(" "), 6)]]
+
+
+def test_atomic_replacement_reports_partial_insertion(monkeypatch):
+    from qwasda import win32
+    monkeypatch.setattr(win32.user32, "SendInput", lambda *args: 1)
+    with pytest.raises(OSError, match="complete replacement"):
+        win32.send_replacement(1, "Д")
+
+
+def test_editor_layout_switch_inside_word_preserves_old_prefix(editor):
+    ed = editor()
+    ed.type("size")
+    ed.set_layout(0x0422)
+    ed.type("l")
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "sizel"
+    assert ed.layout == 0x0409
+
+
+def test_editor_selection_change_cancels_manual_range(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+    ed = editor()
+    ed.type("size L")
+    ed.double_ctrl()
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda read=False: InputContext(1, 2, ed.text, 0, 4))
+    ed.drain()
+    assert ed.text == "size L"
+
+
+def test_editor_unavailable_focus_cancels_manual_range(editor, monkeypatch):
+    ed = editor()
+    ed.type("size L")
+    ed.double_ctrl()
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: None)
+    ed.drain()
+    assert ed.text == "size L"
+
+
+def test_editor_opaque_context_skips_destructive_replacement(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+    ed = editor()
+    ed.type("size L")
+    ed.double_ctrl()
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: InputContext(1, 2))
+    ed.drain()
+    assert ed.text == "size L"
+
+
+def test_editor_external_caret_move_to_identical_suffix_cancels_range(editor):
+    ed = editor("L size ")
+    ed.type("L")
+    ed.double_ctrl()
+    ed.caret = 1
+    ed.drain()
+    assert ed.text == "L size L"
+
+
+@pytest.mark.parametrize("control_class", ["Edit", "RichEditD2DPT"])
+def test_native_reader_returns_text_and_selection(monkeypatch, control_class):
+    import ctypes
+
+    from qwasda import win32
+    monkeypatch.setattr(win32.user32, "GetForegroundWindow", lambda: 1)
+    monkeypatch.setattr(win32.user32, "GetWindowThreadProcessId", lambda *args: 7)
+    def gui_info(tid, pointer):
+        ctypes.cast(pointer, ctypes.POINTER(win32.GUITHREADINFO)).contents.hwndFocus = 2
+        return True
+    monkeypatch.setattr(win32.user32, "GetGUIThreadInfo", gui_info)
+    monkeypatch.setattr(win32, "fg_class", lambda hwnd: control_class)
+    monkeypatch.setattr(win32.user32, "GetWindowLongW", lambda *args: 0)
+    def message(hwnd, msg, wp, lp, flags, timeout, result):
+        assert timeout == 10
+        answer = 0
+        if msg == 0x000E:
+            answer = 6
+        elif msg == 0x000D:
+            buf = ctypes.create_unicode_buffer("size L")
+            ctypes.memmove(lp, buf, ctypes.sizeof(buf))
+            answer = 6
+        elif msg == 0x00B0:
+            ctypes.cast(wp, ctypes.POINTER(ctypes.wintypes.DWORD)).contents.value = 6
+            ctypes.cast(lp, ctypes.POINTER(ctypes.wintypes.DWORD)).contents.value = 6
+        ctypes.cast(result, ctypes.POINTER(ctypes.c_size_t)).contents.value = answer
+        return True
+    monkeypatch.setattr(win32.user32, "SendMessageTimeoutW", message)
+    assert win32.get_input_context(True) == win32.InputContext(1, 2, "size L", 6, 6)
+
+
+def test_native_reader_unknown_control_never_reports_empty_text(monkeypatch):
+    import ctypes
+
+    from qwasda import win32
+    monkeypatch.setattr(win32.user32, "GetForegroundWindow", lambda: 1)
+    monkeypatch.setattr(win32.user32, "GetWindowThreadProcessId", lambda *args: 7)
+    def gui_info(tid, pointer):
+        ctypes.cast(pointer, ctypes.POINTER(win32.GUITHREADINFO)).contents.hwndFocus = 2
+        return True
+    monkeypatch.setattr(win32.user32, "GetGUIThreadInfo", gui_info)
+    monkeypatch.setattr(win32, "fg_class", lambda hwnd: "Chrome_RenderWidgetHostHWND")
+    assert win32.get_input_context(True) == win32.InputContext(1, 2)
+
 
 def test_request_elevation_preserves_arguments_and_adds_marker(monkeypatch):
     from qwasda import admin
@@ -699,38 +1200,21 @@ def test_manual_switch_undoes_only_the_last_manual_suffix(monkeypatch):
         worker.shutdown()
 
 
-def test_replacement_switches_layout_before_separator(monkeypatch):
-    from qwasda.hooks import CorrectionWorker
-    from qwasda import LANG_UKRAINIAN
-
-    worker = CorrectionWorker(
-        dict_loader=MagicMock(),
-        learning=MagicMock(),
-        config=MagicMock(),
-        get_layout_func=MagicMock(return_value=0x0409),
-    )
-    try:
-        events = []
-        monkeypatch.setattr("qwasda.hooks.send_backspaces", lambda count: None)
-        monkeypatch.setattr(
-            "qwasda.hooks.send_unicode_string",
-            lambda text: events.append(("text", text)),
-        )
-        monkeypatch.setattr(
-            "qwasda.hooks.set_foreground_layout",
-            lambda layout: events.append(("layout", layout)),
-        )
-        monkeypatch.setattr(
-            worker,
-            "_send_sep",
-            lambda *sep: events.append(("sep", sep)),
-        )
-
-        worker._replace_single(3, "дякую", LANG_UKRAINIAN, 0xBF, True)
-
-        assert events == [("layout", LANG_UKRAINIAN), ("text", "дякую"), ("sep", (0xBF, True))]
-    finally:
-        worker.shutdown()
+def test_replacement_switches_layout_before_atomic_input(editor, monkeypatch):
+    ed = editor()
+    events = []
+    def change_layout(layout):
+        events.append(("layout", layout))
+        ed.set_layout(layout)
+    def replace(*args):
+        events.append(("replace", ed.layout))
+        ed.replace(*args)
+    monkeypatch.setattr(ed.hooks, "set_foreground_layout", change_layout)
+    monkeypatch.setattr(ed.hooks, "send_replacement", replace)
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "привіт "
+    assert events == [("layout", 0x0422), ("replace", 0x0422)]
 
 
 def test_pending_correction_keeps_short_middle_word_and_target_layout(monkeypatch):
@@ -1430,7 +1914,7 @@ def test_worker_boundary_task_does_not_block_input(monkeypatch):
         worker.shutdown()
 
 
-def test_mouse_click_in_empty_input_resets_context_without_suppressing_first_word():
+def test_mouse_click_resets_context_and_requires_caret_evidence():
     from qwasda.hooks import MouseHook, PhraseBuffer
 
     phrase_buffer = PhraseBuffer()
@@ -1447,11 +1931,11 @@ def test_mouse_click_in_empty_input_resets_context_without_suppressing_first_wor
     assert phrase_buffer.copy() == []
     worker.clear_pending.assert_called_once_with()
     worker.clear_autocorrect_undo.assert_called_once_with()
-    caret_guard.on_focus_change.assert_called_once_with()
-    caret_guard.on_nav.assert_not_called()
+    caret_guard.on_nav.assert_called_once_with()
+    caret_guard.on_focus_change.assert_not_called()
 
 
-def test_mouse_click_with_stale_typed_context_allows_first_word_correction():
+def test_mouse_click_with_stale_typed_context_requires_caret_evidence():
     from qwasda.hooks import MouseHook, PhraseBuffer
 
     phrase_buffer = PhraseBuffer()
@@ -1466,5 +1950,5 @@ def test_mouse_click_with_stale_typed_context_allows_first_word_correction():
 
     keyboard_hook.clear_typed_scans.assert_called_once_with()
     assert phrase_buffer.copy() == []
-    caret_guard.on_focus_change.assert_called_once_with()
-    caret_guard.on_nav.assert_not_called()
+    caret_guard.on_nav.assert_called_once_with()
+    caret_guard.on_focus_change.assert_not_called()

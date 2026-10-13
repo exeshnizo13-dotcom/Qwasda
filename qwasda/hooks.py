@@ -17,7 +17,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -50,14 +50,17 @@ from .win32 import (
     VK_SHIFT,
     VK_SPACE,
     VK_TAB,
-    WIN_VKS,
     WH_KEYBOARD_LL,
     WH_MOUSE_LL,
+    WIN_VKS,
+    WM_APP_COMMIT_CORRECTION,
     WORD_BREAK_VKS,
+    InputContext,
+    get_input_context,
     kernel32,
-    send_backspaces,
     send_key,
     send_key_shifted,
+    send_replacement,
     send_unicode_string,
     set_foreground_layout,
     user32,
@@ -188,7 +191,9 @@ class CaretGuard:
         return result
 
     def on_focus_change(self) -> None:
-        self._suppressed = False
+        # A new focus may be an empty field or the middle of existing text.
+        # The first letter can release this guard using actual caret context.
+        self._suppressed = True
 
     @property
     def suppressed(self) -> bool:
@@ -277,6 +282,24 @@ class CorrectionTask:
     phrase: list[PhraseToken] | None = None
     input_reserved: bool = False
     separator_suppressed: bool = False
+    context: InputContext | None = None
+    history: str = ""
+    generation: int = 0
+    caret: int | None = None
+
+
+class _StaleReplacement(Exception):
+    """The prepared range no longer belongs to the current input context."""
+
+
+@dataclass
+class _CommitRequest:
+    callback: Callable[[], None]
+    done: threading.Event
+    error: Exception | None = None
+    cancelled: bool = False
+    started: bool = False
+    guard: threading.Lock = field(default_factory=threading.Lock)
 
 
 class CorrectionWorker:
@@ -312,6 +335,7 @@ class CorrectionWorker:
         self._seq_lock = threading.Lock()
         self._correcting = False
         self._input_seq = 0
+        self._context_generation = 0
         self._pending_corrections: list[tuple[int, str, int, int, bool]] = []
         # A phrase may begin with a word that is valid in both layouts (for
         # example ``ye`` in English and ``ну`` in Ukrainian).  Keep that
@@ -325,6 +349,11 @@ class CorrectionWorker:
         self._autocorrect_undo_available = False
         self._last_manual: tuple[list[PhraseSegment], int, int] | None = None
         self._manual_undo_available = False
+        self._last_manual_visible = ""
+        self._active_task: CorrectionTask | None = None
+        self._keyboard_hook: KeyboardHook | None = None
+        self._commit_thread_id: int | None = None
+        self._commits: queue.Queue[_CommitRequest] = queue.Queue()
 
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -347,11 +376,46 @@ class CorrectionWorker:
         with self._seq_lock:
             return self._input_seq
 
+    def commit_pending(self) -> None:
+        """Called only by the message/hook thread; never acquire worker locks."""
+        while not self._commits.empty():
+            request = self._commits.get_nowait()
+            try:
+                with request.guard:
+                    if request.cancelled:
+                        continue
+                    request.started = True
+                request.callback()
+            except Exception as error:
+                request.error = error
+            finally:
+                request.done.set()
+
+    def _dispatch_commit(self, callback: Callable[[], None]) -> None:
+        if self._commit_thread_id is None:
+            raise _StaleReplacement("No hook thread available for replacement")
+        request = _CommitRequest(callback, threading.Event())
+        self._commits.put(request)
+        if not user32.PostThreadMessageW(self._commit_thread_id, WM_APP_COMMIT_CORRECTION, 0, 0):
+            request.cancelled = True
+            raise _StaleReplacement("Unable to schedule replacement")
+        if not request.done.wait(1.0):
+            with request.guard:
+                if not request.started:
+                    request.cancelled = True
+                    raise _StaleReplacement("Hook thread did not accept replacement")
+            # Once accepted, a commit belongs to the hook thread until it has
+            # finished. Never let a timeout start another task concurrently.
+            request.done.wait()
+        if request.error:
+            raise request.error
+
     def clear_autocorrect_undo(self) -> None:
         self._clear_undo_requested.set()
 
     def clear_pending(self) -> None:
         """Discard confirmed corrections and unresolved phrase context."""
+        self._context_generation += 1
         self._clear_pending_requested.set()
 
     def _consume_async_controls_locked(self) -> None:
@@ -383,6 +447,10 @@ class CorrectionWorker:
                     self._do_manual(task)
                 else:
                     self._do_auto(task)
+            except _StaleReplacement:
+                self._pending_corrections.clear()
+                self._clear_deferred_prefix()
+                self.clear_autocorrect_undo()
             except Exception:
                 self._logger.exception(
                     "Correction task failed",
@@ -415,9 +483,12 @@ class CorrectionWorker:
 
         with self._lock:
             self._consume_async_controls_locked()
+            if task.generation != self._context_generation:
+                return
             if self._correcting:
                 return
             self._correcting = True
+            self._active_task = task
 
             # A task with a word is queued from the punctuation/space key-down,
             # so its separator still needs a moment to reach the target app.
@@ -443,6 +514,11 @@ class CorrectionWorker:
                 self.config.min_en_to_uk,
                 getattr(self.config, "ru_to_uk_enabled", True),
             )
+            if len(task.scans) == 1 and layout == LANG_ENGLISH:
+                prefix = task.history[:-len(task.scans) - (0 if task.separator_suppressed else 1)].rstrip()
+                previous = prefix.split()[-1] if prefix else ""
+                if previous and self.dict_loader.contains_en(previous.lower()):
+                    converted, target = None, None
             self._consume_async_controls_locked()
 
             if self._defer_or_confirm_prefix(task, converted, target):
@@ -469,7 +545,7 @@ class CorrectionWorker:
                     # range here used to leave text such as ``ntgth ws`` on
                     # screen and only switch the layout for the next word.
                     pending_target = self._pending_corrections[-1][2]
-                    passthrough = self._scans_to_layout(task.scans, pending_target)
+                    passthrough, _ = self._pending_passthrough(task, pending_target)
                     self._pending_corrections.append(
                         (
                             len(task.scans),
@@ -494,7 +570,7 @@ class CorrectionWorker:
             if converted is None or target is None:
                 # Current word OK, but have pending - apply them
                 pending_target = pending[-1][2]
-                cur_text = self._scans_to_layout(task.scans, pending_target)
+                cur_text, pending_target = self._pending_passthrough(task, pending_target)
                 self._replace_batch(
                     pending,
                     len(task.scans),
@@ -545,12 +621,7 @@ class CorrectionWorker:
     def _replace_single(
         self, strip_len: int, text: str, target_layout: int, sep_vk: int, sep_shifted: bool
     ) -> None:
-        send_backspaces(strip_len)
-        time.sleep(0.02)
-        set_foreground_layout(target_layout)
-        time.sleep(0.02)
-        send_unicode_string(text)
-        self._send_sep(sep_vk, sep_shifted)
+        self._commit_replace(strip_len, text, target_layout, (sep_vk, sep_shifted))
 
     def _replace_batch(
         self,
@@ -566,17 +637,90 @@ class CorrectionWorker:
         for orig_len, _, _, psep_vk, _ in pending:
             total_bs += orig_len + (1 if psep_vk else 0)
 
-        send_backspaces(total_bs)
-        time.sleep(0.02)
-        set_foreground_layout(cur_target)
-        time.sleep(0.02)
+        text = "".join(ptext + self._separator_text(psep_vk, psep_shifted)
+                       for _, ptext, _, psep_vk, psep_shifted in pending)
+        self._commit_replace(total_bs, text + cur_text, cur_target,
+                             (cur_sep_vk, cur_sep_shifted))
 
-        for _, ptext, _, psep_vk, psep_shifted in pending:
-            send_unicode_string(ptext)
-            self._send_sep(psep_vk, psep_shifted)
+    @staticmethod
+    def _separator_text(vk: int, shifted: bool = False) -> str:
+        if not vk:
+            return ""
+        if vk in (VK_SPACE, VK_RETURN, VK_TAB):
+            return {VK_SPACE: " ", VK_RETURN: "\n", VK_TAB: "\t"}[vk]
+        normal = {0xBA: ";", 0xBB: "=", 0xBC: ",", 0xBD: "-", 0xBE: ".",
+                  0xBF: "/", 0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'"}
+        shifted_chars = {0xBA: ":", 0xBB: "+", 0xBC: "<", 0xBD: "_", 0xBE: ">",
+                         0xBF: "?", 0xC0: "~", 0xDB: "{", 0xDC: "|", 0xDD: "}", 0xDE: '"'}
+        if 0x30 <= vk <= 0x39:
+            return ")!@#$%^&*("[vk - 0x30] if shifted else chr(vk)
+        return (shifted_chars if shifted else normal).get(vk, "")
 
-        send_unicode_string(cur_text)
-        self._send_sep(cur_sep_vk, cur_sep_shifted)
+    def _segments_text(self, segments: list[PhraseSegment]) -> str:
+        return "".join(value if kind == "text" else self._separator_text(
+            *(value if isinstance(value, tuple) else (value, False)))
+            for kind, value in segments)
+
+    def _commit_replace(self, strip_len: int, text: str, target: int,
+                        separator: tuple[int, bool] = (0, False),
+                        source: str | None = None) -> None:
+        task = self._active_task
+        if task is None or task.context is None or strip_len <= 0:
+            raise _StaleReplacement("Missing current input range")
+        expected = source if source is not None else task.history[-strip_len:]
+        if len(expected) != strip_len:
+            raise _StaleReplacement("Replacement exceeds observed input")
+
+        def commit() -> None:
+            context = get_input_context(True)
+            if context is None or context.identity != task.context.identity:
+                raise _StaleReplacement("Focus changed")
+            if context.text is None:
+                raise _StaleReplacement("Editor cannot confirm the replacement range")
+            if context.start != context.end or context.start is None:
+                raise _StaleReplacement("Selection changed")
+            if context.start != task.caret:
+                raise _StaleReplacement("Caret moved outside the observed range")
+            if context.start < strip_len or context.text[context.start - strip_len:context.start] != expected:
+                raise _StaleReplacement("Visible suffix differs from observed input")
+            if self.get_seq() != task.seq or task.generation != self._context_generation:
+                raise _StaleReplacement("Input changed before commit")
+            previous_layout = self.get_layout(True)
+            set_foreground_layout(target)
+            # Layout activation can pump messages. Check focus and sequence
+            # again, immediately before the single atomic input batch.
+            current = get_input_context(True)
+            if (current is None or current.identity != task.context.identity
+                    or self.get_seq() != task.seq or task.generation != self._context_generation
+                    or (context.text is not None and (context.text, context.start, context.end)
+                        != (current.text, current.start, current.end))):
+                if current is not None and current.identity == task.context.identity:
+                    set_foreground_layout(previous_layout)
+                raise _StaleReplacement("Input changed during layout activation")
+            vk, shifted = separator
+            final_key = separator if vk in (VK_RETURN, VK_TAB) else (0, False)
+            payload = text if final_key[0] else text + self._separator_text(vk, shifted)
+            try:
+                send_replacement(strip_len, payload, final_key)
+            except Exception:
+                if self._keyboard_hook is not None:
+                    self._keyboard_hook.clear_typed_scans()
+                    self._keyboard_hook.phrase_buffer.clear()
+                    self._keyboard_hook.caret_guard.on_nav()
+                self.clear_pending()
+                self.clear_autocorrect_undo()
+                raise
+            hook = self._keyboard_hook
+            if hook is not None:
+                hook.clear_typed_scans()
+                hook.phrase_buffer.clear()
+                hook._phrase_layout = None
+                if separator[0]:
+                    hook.caret_guard.on_word_break()
+                else:
+                    hook.caret_guard.on_nav()
+
+        self._dispatch_commit(commit)
 
     def _send_sep(self, vk: int, shifted: bool) -> None:
         if vk == 0x20:  # Space
@@ -599,6 +743,18 @@ class CorrectionWorker:
             return scans_to_rus(scans)
         return scans_to_eng(scans)
 
+    def _pending_passthrough(self, task: CorrectionTask, target: int) -> tuple[str, int]:
+        """A pending batch must not silently convert valid mixed-language text."""
+        source = self._scans_to_layout(task.scans, task.layout)
+        valid_source = (
+            task.layout == LANG_ENGLISH
+            and (len(task.scans) == 1 or self.dict_loader.contains_en(source.lower()) is True)
+        ) or (task.layout == LANG_UKRAINIAN and self.dict_loader.contains_uk(source.lower()) is True)
+        valid_source = bool(source) and valid_source
+        if valid_source:
+            return source, task.layout
+        return self._scans_to_layout(task.scans, target), target
+
     # -------------------------------------------------------------------------
     # Manual conversion
     # -------------------------------------------------------------------------
@@ -608,17 +764,17 @@ class CorrectionWorker:
 
         with self._lock:
             self._consume_async_controls_locked()
+            if self.get_seq() != task.seq or task.generation != self._context_generation:
+                return
             if self._correcting:
                 return
             self._correcting = True
+            self._active_task = task
             self._pending_corrections.clear()
             self._clear_deferred_prefix()
 
-            # Auto-correct undo takes precedence over the phrase buffer.  The
-            # buffer deliberately spans word boundaries and therefore still
-            # contains the original scans after an auto-correction.  Converting
-            # it first would rewrite the whole phrase instead of restoring the
-            # last corrected word.
+            # Undo stores the actual replacement text; the hook history has
+            # already been settled and cleared after the previous commit.
             if self._autocorrect_undo_available and self._last_autocorrect:
                 self._undo_autocorrect()
                 self._correcting = False
@@ -632,7 +788,7 @@ class CorrectionWorker:
                 self._correcting = False
                 return
 
-            layout = self.get_layout(True)
+            layout = task.layout or self.get_layout(True)
             phrase = task.phrase or []
             phrase = manual_phrase_suffix(
                 phrase,
@@ -651,6 +807,7 @@ class CorrectionWorker:
                     original_segments = self._render_phrase(phrase, layout)
                     self._replace_phrase(segments, strip_len, target)
                     self._last_manual = (original_segments, strip_len, layout)
+                    self._last_manual_visible = self._segments_text(segments)
                     self._manual_undo_available = True
                     self._autocorrect_undo_available = False
                     self._last_autocorrect = None
@@ -819,20 +976,8 @@ class CorrectionWorker:
         return True
 
     def _replace_phrase(self, segments: list[PhraseSegment], strip_len: int, target: int) -> None:
-        send_backspaces(strip_len)
-        time.sleep(0.02)
-        set_foreground_layout(target)
-        time.sleep(0.02)
-        for kind, val in segments:
-            if kind == "text":
-                assert isinstance(val, str)
-                send_unicode_string(val)
-            else:
-                if isinstance(val, tuple):
-                    self._send_sep(*val)
-                else:
-                    assert isinstance(val, int)
-                    self._send_sep(val, False)
+        source = self._last_manual_visible if self._manual_undo_available else None
+        self._commit_replace(strip_len, self._segments_text(segments), target, source=source)
 
     def _learn_from_phrase(
         self, phrase: list[PhraseToken], from_layout: int, to_layout: int
@@ -873,12 +1018,8 @@ class CorrectionWorker:
         else:
             orig_text = scans_to_eng(orig_scans)
 
-        send_backspaces(len(converted) + (1 if sep_vk else 0))
-        time.sleep(0.02)
-        set_foreground_layout(from_layout)
-        time.sleep(0.02)
-        send_unicode_string(orig_text)
-        self._send_sep(sep_vk, sep_shifted)
+        suffix = converted + self._separator_text(sep_vk, sep_shifted)
+        self._commit_replace(len(suffix), orig_text, from_layout, (sep_vk, sep_shifted), suffix)
 
         if self.config.learning_enabled:
             self.learning.learn_block_word(orig_text.lower(), from_layout)
@@ -922,6 +1063,7 @@ class KeyboardHook:
         self._cached_layout = LANG_ENGLISH
         self._cached_layout_time = 0.0
         self._word_layout: int | None = None
+        self._phrase_layout: int | None = None
         self._restore_layout_on_next_letter = False
         self._shortcut_modifiers_down: set[str] = set()
         self._last_event_time = 0.0
@@ -930,8 +1072,10 @@ class KeyboardHook:
         self._callback_count = 0
         self._install_last_error: int | None = None
         self._install_generation = 0
+        self.worker._keyboard_hook = self
 
     def install(self, hinst: int) -> bool:
+        self.worker._commit_thread_id = int(kernel32.GetCurrentThreadId())
         self._callback = HOOKPROC(self._hook_proc)
         self._hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._callback, hinst, 0)
         self._install_last_error = None if self._hook is not None else int(kernel32.GetLastError())
@@ -1019,6 +1163,10 @@ class KeyboardHook:
         else:
             get_seq = getattr(self.worker, "get_seq", None)
             seq = get_seq() if callable(get_seq) else 0
+        context = get_input_context(True)
+        caret = context.end if context is not None else None
+        if caret is not None and not suppress_separator and sep_vk:
+            caret += 1
         self.worker.enqueue(
             CorrectionTask(
                 scans=scans,
@@ -1029,8 +1177,24 @@ class KeyboardHook:
                 is_manual=False,
                 input_reserved=False,
                 separator_suppressed=suppress_separator,
+                context=context,
+                history=self.worker._segments_text(self.worker._render_phrase(
+                    self.phrase_buffer.copy(), layout)) +
+                    ("" if suppress_separator else self.worker._separator_text(sep_vk, sep_shifted)),
+                generation=self.worker._context_generation,
+                caret=caret,
             )
         )
+
+    def manual_task(self) -> CorrectionTask:
+        layout = self._phrase_layout or self.get_layout(True)
+        phrase = self.phrase_buffer.copy()
+        context = get_input_context(True)
+        return CorrectionTask([], layout, 0, False, self.worker.get_seq(), is_manual=True,
+                              phrase=phrase, context=context,
+                              history=self.worker._segments_text(self.worker._render_phrase(phrase, layout)),
+                              generation=self.worker._context_generation,
+                              caret=context.end if context is not None else None)
 
     def _hook_proc(self, nCode: int, wParam: int, lParam: int) -> int:
         if nCode < 0:
@@ -1067,17 +1231,7 @@ class KeyboardHook:
             and self.double_tap.on_trigger_up(time.time(), self.config.double_tap_window, vk)
             and self.enabled_flag.is_set()
         ):
-            self.worker.enqueue(
-                CorrectionTask(
-                    scans=[],
-                    layout=0,
-                    sep_vk=0,
-                    sep_shifted=False,
-                    seq=0,
-                    is_manual=True,
-                    phrase=self.phrase_buffer.copy(),
-                )
-            )
+            self.worker.enqueue(self.manual_task())
             return _call_next_hook(self._hook, nCode, wParam, lParam)
 
         if is_up:
@@ -1086,11 +1240,6 @@ class KeyboardHook:
         # Key DOWN - real input
         self.worker.increment_seq()
 
-        # If correction in progress, ignore but dirty tap detector
-        if self.worker._correcting:
-            self.double_tap.on_other_key()
-            return _call_next_hook(self._hook, nCode, wParam, lParam)
-
         # Window change detection
         if self._foreground_changed():
             self._typed_scans.clear()
@@ -1098,6 +1247,7 @@ class KeyboardHook:
             self.worker.clear_pending()
             self.worker.clear_autocorrect_undo()
             self.phrase_buffer.clear()
+            self._phrase_layout = None
             self.caret_guard.on_focus_change()
 
         # Trigger key (Ctrl) down
@@ -1121,6 +1271,7 @@ class KeyboardHook:
             self._typed_scans.clear()
             self._word_layout = None
             self.phrase_buffer.clear()
+            self._phrase_layout = None
             if not is_layout_switch_hotkey:
                 self.worker.clear_pending()
             return _call_next_hook(self._hook, nCode, wParam, lParam)
@@ -1130,6 +1281,12 @@ class KeyboardHook:
 
         # Backspace
         if vk == VK_BACK:
+            if not self._typed_scans:
+                # Backspace crossed a boundary; the remaining token may be
+                # only the tail of an existing word, in a different layout.
+                self.phrase_buffer.clear()
+                self._phrase_layout = None
+                self.caret_guard.on_nav()
             if self._typed_scans:
                 self._typed_scans.pop()
             self.phrase_buffer.backspace()
@@ -1175,8 +1332,32 @@ class KeyboardHook:
 
         # Letter keys (by scan code)
         if sc in LETTER_SCANS:
+            if (self._typed_scans and not self._restore_layout_on_next_letter
+                    and self.get_layout(True) != self._word_layout):
+                # A physical layout switch inside a word creates a fragment
+                # with different provenance; never reinterpret the old prefix.
+                self.clear_typed_scans()
+                self.phrase_buffer.clear()
+                self.worker.clear_pending()
+                self.caret_guard.on_nav()
             if not self._typed_scans:
                 self._word_layout = self.get_layout(True)
+                context = get_input_context(True)
+                if (context is not None and context.text is not None
+                        and context.start is not None and context.start == context.end):
+                    pos = context.start
+                    left = context.text[pos - 1:pos] if pos else ""
+                    right = context.text[pos:pos + 1]
+                    if not any(ch.isalnum() or ch in "'’_" for ch in left + right):
+                        self.caret_guard.on_word_break()
+                    else:
+                        self.caret_guard.on_nav()
+                else:
+                    self.caret_guard.on_nav()
+                if self._phrase_layout is not None and self._phrase_layout != self._word_layout:
+                    self.phrase_buffer.clear()
+                    self.worker.clear_pending()
+                self._phrase_layout = self._word_layout
                 self._restore_layout_on_next_letter = False
             elif self._restore_layout_on_next_letter:
                 self._restore_partial_word_layout()
@@ -1187,6 +1368,7 @@ class KeyboardHook:
             self._typed_scans.append((sc, shifted))
             if len(self._typed_scans) > 100:
                 del self._typed_scans[:-50]
+                self.caret_guard.on_nav()
             self.phrase_buffer.add_letter(sc, shifted)
             return _call_next_hook(self._hook, nCode, wParam, lParam)
 
@@ -1322,8 +1504,7 @@ class MouseHook:
         self.phrase_buffer.clear()
         self.worker.clear_pending()
         self.worker.clear_autocorrect_undo()
-        # A mouse click starts a fresh input context.  The previous phrase
-        # cannot tell us whether the destination is an existing word or a new
-        # empty field, so carrying navigation suppression across the click
-        # incorrectly skips the first word in the common focus-change case.
-        self.caret_guard.on_focus_change()
+        # The destination may be an existing word. The next letter can release
+        # suppression only if the editor confirms a genuine word boundary.
+        self.keyboard_hook._phrase_layout = None
+        self.caret_guard.on_nav()
