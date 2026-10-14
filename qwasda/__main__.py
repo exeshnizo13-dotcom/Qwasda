@@ -8,6 +8,7 @@ from pathlib import Path
 from .config import Config
 from .engine import QwasdaEngine
 from .single_instance import request_shutdown
+from .uia_context import verify_accessibility
 from .updater import apply_update
 from .version import __version__
 
@@ -53,7 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     if args == ["--shutdown"]:
         return 0 if request_shutdown() else 1
     if args == ["--smoke-test"]:
-        return 0
+        return 0 if verify_accessibility() else 1
     if len(args) == 2 and args[0] == "--apply-update":
         return apply_update(Path(args[1]))
     config = Config()

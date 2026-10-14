@@ -71,6 +71,9 @@ def main() -> int:
     (build_dir / "update-public-keys.json").write_text(
         json.dumps(key_payload, sort_keys=True), encoding="utf-8"
     )
+    # Generate the system UI Automation interfaces before dependency analysis,
+    # so a frozen portable does not need to generate Python modules at runtime.
+    run(sys.executable, "-c", "import comtypes.client; comtypes.client.GetModule('UIAutomationCore.dll')")
     run(sys.executable, "-m", "PyInstaller", "Qwasda.spec", "--clean", "--noconfirm")
     dist_dir = ROOT / "dist" / "Qwasda"
     if not (dist_dir / "Qwasda.exe").is_file():

@@ -286,6 +286,7 @@ class CorrectionTask:
     history: str = ""
     generation: int = 0
     caret: int | None = None
+    require_boundary: bool = False
 
 
 class _StaleReplacement(Exception):
@@ -679,10 +680,22 @@ class CorrectionWorker:
                 raise _StaleReplacement("Editor cannot confirm the replacement range")
             if context.start != context.end or context.start is None:
                 raise _StaleReplacement("Selection changed")
-            if context.start != task.caret:
+            if task.context.element_id is not None and context.element_id != task.context.element_id:
+                raise _StaleReplacement("Focused text element changed")
+            if task.caret is not None and context.start != task.caret:
                 raise _StaleReplacement("Caret moved outside the observed range")
+            if task.caret is None and not task.require_boundary:
+                raise _StaleReplacement("No observed caret position")
             if context.start < strip_len or context.text[context.start - strip_len:context.start] != expected:
                 raise _StaleReplacement("Visible suffix differs from observed input")
+            if task.require_boundary:
+                # A transiently unreadable hook-time snapshot must not disable
+                # all corrections. Confirm the complete word/run here instead.
+                start = context.start - strip_len
+                left = context.text[start - 1:start] if start else ""
+                right = context.text[context.start:context.start + 1]
+                if any(ch.isalnum() or ch in "'’_" for ch in left + right):
+                    raise _StaleReplacement("Observed range is part of an existing word")
             if self.get_seq() != task.seq or task.generation != self._context_generation:
                 raise _StaleReplacement("Input changed before commit")
             previous_layout = self.get_layout(True)
@@ -692,8 +705,8 @@ class CorrectionWorker:
             current = get_input_context(True)
             if (current is None or current.identity != task.context.identity
                     or self.get_seq() != task.seq or task.generation != self._context_generation
-                    or (context.text is not None and (context.text, context.start, context.end)
-                        != (current.text, current.start, current.end))):
+                    or (context.text, context.start, context.end, context.element_id)
+                        != (current.text, current.start, current.end, current.element_id)):
                 if current is not None and current.identity == task.context.identity:
                     set_foreground_layout(previous_layout)
                 raise _StaleReplacement("Input changed during layout activation")
@@ -1064,6 +1077,7 @@ class KeyboardHook:
         self._cached_layout_time = 0.0
         self._word_layout: int | None = None
         self._phrase_layout: int | None = None
+        self._word_context_unknown = False
         self._restore_layout_on_next_letter = False
         self._shortcut_modifiers_down: set[str] = set()
         self._last_event_time = 0.0
@@ -1127,6 +1141,7 @@ class KeyboardHook:
         self._typed_scans.clear()
         self._word_layout = None
         self._restore_layout_on_next_letter = False
+        self._word_context_unknown = False
 
     def reset_runtime_state(self) -> None:
         """Clear state that can straddle a suspend/resume boundary."""
@@ -1155,7 +1170,8 @@ class KeyboardHook:
         sep_vk: int,
         sep_shifted: bool,
         suppress_separator: bool = False,
-    ) -> None:
+        require_boundary: bool = False,
+    ) -> bool:
         """Queue a boundary check without blocking the low-level callback."""
         current_seq = getattr(self.worker, "_input_seq", None)
         if isinstance(current_seq, int):
@@ -1164,7 +1180,18 @@ class KeyboardHook:
             get_seq = getattr(self.worker, "get_seq", None)
             seq = get_seq() if callable(get_seq) else 0
         context = get_input_context(True)
-        caret = context.end if context is not None else None
+        source = self.worker._scans_to_layout(scans, layout)
+        snapshot_current = (context is not None and context.text is not None
+                            and context.start is not None and context.start == context.end)
+        if snapshot_current and isinstance(source, str):
+            snapshot_current = context.text[:context.end].endswith(source)
+        if suppress_separator and not snapshot_current:
+            # Never swallow Enter/Tab while the editor cannot confirm its
+            # target. It may submit a message or move to a different field.
+            self.worker.clear_pending()
+            return False
+        caret = context.end if snapshot_current else None
+        require_boundary = require_boundary or not snapshot_current
         if caret is not None and not suppress_separator and sep_vk:
             caret += 1
         self.worker.enqueue(
@@ -1183,8 +1210,10 @@ class KeyboardHook:
                     ("" if suppress_separator else self.worker._separator_text(sep_vk, sep_shifted)),
                 generation=self.worker._context_generation,
                 caret=caret,
+                require_boundary=require_boundary,
             )
         )
+        return suppress_separator
 
     def manual_task(self) -> CorrectionTask:
         layout = self._phrase_layout or self.get_layout(True)
@@ -1312,11 +1341,14 @@ class KeyboardHook:
         if vk in WORD_BREAK_VKS:
             suppressed = self.caret_guard.on_word_break()
             suppress_separator = False
-            if self.config.auto_correct_enabled and not suppressed:
+            check_unknown = self._word_context_unknown and vk == VK_SPACE
+            if self.config.auto_correct_enabled and (not suppressed or check_unknown):
                 scans = list(self._typed_scans)
                 layout = self._word_layout or self.get_layout(True)
                 suppress_separator = bool(scans) and vk in (VK_RETURN, VK_TAB)
-                self._enqueue_auto(scans, layout, vk, False, suppress_separator)
+                suppress_separator = self._enqueue_auto(
+                    scans, layout, vk, False, suppress_separator,
+                    require_boundary=self._word_context_unknown)
             # Enter can submit a message.  Never keep it in the manual
             # conversion buffer: replaying a stale phrase would replay Enter
             # and could send the preceding message again.
@@ -1343,6 +1375,7 @@ class KeyboardHook:
             if not self._typed_scans:
                 self._word_layout = self.get_layout(True)
                 context = get_input_context(True)
+                self._word_context_unknown = context is None or context.text is None
                 if (context is not None and context.text is not None
                         and context.start is not None and context.start == context.end):
                     pos = context.start
@@ -1380,11 +1413,12 @@ class KeyboardHook:
             self.config.auto_correct_enabled
             and self._typed_scans
             and is_word_terminator(vk, term_shifted)
-            and not self.caret_guard.on_word_break()
+            and (not self.caret_guard.on_word_break() or self._word_context_unknown)
         ):
             scans = list(self._typed_scans)
             layout = self._word_layout or self.get_layout(True)
-            self._enqueue_auto(scans, layout, vk, term_shifted)
+            self._enqueue_auto(scans, layout, vk, term_shifted,
+                               require_boundary=self._word_context_unknown)
         else:
             self.caret_guard.on_word_break()
 

@@ -11,7 +11,7 @@ a = Analysis(
         ('data/dictionary-manifest.json', 'data'),
         ('build/update-public-keys.json', '.'),
     ],
-    hiddenimports=['six', 'six.moves'],
+    hiddenimports=['six', 'six.moves', 'comtypes.gen.UIAutomationClient'],
     version='version_info.txt',
     icon='assets/qwasda.ico',
     hookspath=[],

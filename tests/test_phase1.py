@@ -456,6 +456,87 @@ def test_editor_opaque_context_skips_destructive_replacement(editor, monkeypatch
     assert ed.text == "size L"
 
 
+def test_editor_temporarily_unreadable_hook_context_does_not_disable_auto(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+    ed = editor()
+    # A field may not answer while its physical key is still inside the hook.
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: InputContext(1, 2))
+    ed.type("ghbdsn ")
+    monkeypatch.setattr(ed.hooks, "get_input_context", ed.context)
+    ed.drain()
+    assert ed.text == "привіт "
+    assert ed.layout == 0x0422
+
+
+def test_editor_hook_snapshot_lag_does_not_disable_auto(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+    ed = editor()
+    ed.type("ghbdsn")
+    # The preceding physical letter has not yet been handled by the editor.
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: InputContext(1, 2, "ghbds", 5, 5))
+    ed.key(0x20)
+    monkeypatch.setattr(ed.hooks, "get_input_context", ed.context)
+    ed.drain()
+    assert ed.text == "привіт "
+
+
+def test_editor_deferred_context_still_rejects_fragment(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+    ed = editor("prefix")
+    ed.mouse._reset_input_context()
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: InputContext(1, 2))
+    ed.type("ghbdsn ")
+    monkeypatch.setattr(ed.hooks, "get_input_context", ed.context)
+    ed.drain()
+    assert ed.text == "prefixghbdsn "
+
+
+@pytest.mark.parametrize("separator", [0x0D, 0x09])
+def test_editor_unreadable_context_does_not_swallow_enter_or_tab(editor, monkeypatch, separator):
+    from qwasda.win32 import InputContext
+    ed = editor()
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: InputContext(1, 2))
+    ed.type("ghbdsn")
+    ed.key(separator)
+    ed.drain()
+    assert ed.text == "ghbdsn" + ("\n" if separator == 0x0D else "\t")
+
+
+def test_editor_browser_context_preserves_auto_and_manual(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+    ed = editor()
+    def browser_context(read_text=False):
+        context = ed.context(read_text)
+        return InputContext(context.foreground, context.focus, context.text,
+                            context.start, context.end, (42, 3))
+    monkeypatch.setattr(ed.hooks, "get_input_context", browser_context)
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "привіт "
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "ghbdsn "
+    ed.type("size L")
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "ghbdsn size Д"
+
+
+def test_editor_browser_focus_change_with_identical_text_cancels_range(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+    ed = editor()
+    element_id = (42, 3)
+    def context(read_text=False):
+        base = ed.context(read_text)
+        return InputContext(base.foreground, base.focus, base.text, base.start, base.end, element_id)
+    monkeypatch.setattr(ed.hooks, "get_input_context", context)
+    ed.type("size L")
+    ed.double_ctrl()
+    element_id = (42, 4)
+    ed.drain()
+    assert ed.text == "size L"
+
+
 def test_editor_external_caret_move_to_identical_suffix_cancels_range(editor):
     ed = editor("L size ")
     ed.type("L")
@@ -1566,7 +1647,7 @@ def test_keyboard_hook_suppresses_enter_until_word_is_checked(monkeypatch):
 
     from qwasda import LANG_ENGLISH
     from qwasda.hooks import DoubleTapDetector, KeyboardHook
-    from qwasda.win32 import KBDLLHOOKSTRUCT, VK_RETURN, WM_KEYDOWN
+    from qwasda.win32 import InputContext, KBDLLHOOKSTRUCT, VK_RETURN, WM_KEYDOWN
 
     worker = MagicMock()
     worker._correcting = False
@@ -1586,6 +1667,7 @@ def test_keyboard_hook_suppresses_enter_until_word_is_checked(monkeypatch):
         get_layout_func=MagicMock(return_value=LANG_ENGLISH),
     )
     hook._typed_scans = [(0x19, True), (0x26, False), (0x21, False)]
+    monkeypatch.setattr("qwasda.hooks.get_input_context", lambda *args: InputContext(1, 2, "Plf", 3, 3))
     monkeypatch.setattr(hook, "_foreground_changed", lambda: False)
     monkeypatch.setattr("qwasda.hooks._call_next_hook", lambda *args: 0)
     event = KBDLLHOOKSTRUCT(vkCode=VK_RETURN, scanCode=0x1C, flags=0, time=0)
