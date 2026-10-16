@@ -457,7 +457,7 @@ class InputContext:
         return self.foreground, self.focus
 
 
-def get_input_context(read_text: bool = False) -> InputContext | None:
+def get_input_context(read_text: bool = False, *, allow_accessibility: bool = True) -> InputContext | None:
     """Read focus identity and, for native Edit controls, text and selection.
 
     Unknown controls never masquerade as empty fields. Bounded synchronous
@@ -475,7 +475,7 @@ def get_input_context(read_text: bool = False) -> InputContext | None:
     if not read_text:
         return context
     if not (name == "edit" or name.startswith("richedit")):
-        return _accessible_input_context(context)
+        return _accessible_input_context(context) if allow_accessibility else context
     # Password controls must never contribute text to the conversion history.
     if user32.GetWindowLongW(focus, -16) & 0x20:  # GWL_STYLE / ES_PASSWORD
         return context
@@ -488,13 +488,13 @@ def get_input_context(read_text: bool = False) -> InputContext | None:
 
     length = message(0x000E)  # WM_GETTEXTLENGTH
     if length is None or length > 65536:
-        return _accessible_input_context(context)
+        return _accessible_input_context(context) if allow_accessibility else context
     buf = ctypes.create_unicode_buffer(length + 1)
     count = message(0x000D, length + 1, ctypes.addressof(buf))  # WM_GETTEXT
     start, end = wintypes.DWORD(), wintypes.DWORD()
     selection = message(0x00B0, ctypes.addressof(start), ctypes.addressof(end))  # EM_GETSEL
     if count != length or selection is None or max(start.value, end.value) > length:
-        return _accessible_input_context(context)
+        return _accessible_input_context(context) if allow_accessibility else context
     # Edit offsets count UTF-16 units, whereas Python indexes code points.
     raw = buf.value.encode("utf-16-le")
     a = len(raw[:start.value * 2].decode("utf-16-le", errors="surrogatepass"))

@@ -62,7 +62,7 @@ class _Editor:
         monkeypatch.setattr(hooks, "send_replacement", self.replace)
         monkeypatch.setattr(self.worker, "_dispatch_commit", lambda commit: commit())
 
-    def context(self, read_text=False):
+    def context(self, read_text=False, **_kwargs):
         from qwasda.win32 import InputContext
         return InputContext(1, 2, self.text if read_text else None,
                             self.caret if read_text else None, self.caret if read_text else None)
@@ -364,6 +364,85 @@ def test_editor_actual_dispatch_runs_commit_on_hook_thread(editor, monkeypatch):
     assert ed.hook.phrase_buffer.copy() == []
 
 
+@pytest.mark.parametrize("manual", [False, True])
+def test_editor_accessibility_reader_never_waits_on_hook_thread(editor, monkeypatch, manual):
+    """A provider requiring the message thread must be read off that thread."""
+    from qwasda.hooks import CorrectionWorker
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    owner = threading.get_ident()
+    provider_threads = []
+    def context(read_text=False, *, allow_accessibility=True):
+        if not read_text or not allow_accessibility:
+            return InputContext(1, 2)
+        provider_threads.append(threading.get_ident())
+        if threading.get_ident() == owner:
+            # Provider cannot reply while its hook/message thread is waiting.
+            return InputContext(1, 2)
+        value = ed.context(True)
+        return InputContext(1, 2, value.text, value.start, value.end, (42, 1))
+    monkeypatch.setattr(ed.hooks, "get_input_context", context)
+    ed.worker._commit_thread_id = 123
+    monkeypatch.setattr(ed.worker, "_dispatch_commit",
+                        CorrectionWorker._dispatch_commit.__get__(ed.worker))
+    posted = threading.Event()
+    monkeypatch.setattr(ed.hooks.user32, "PostThreadMessageW", lambda *args: posted.set() or True)
+    if manual:
+        ed.type("size L")
+        ed.double_ctrl()
+    else:
+        ed.type("ghbdsn ")
+    errors = []
+    def run():
+        try:
+            ed.drain()
+        except BaseException as error:
+            errors.append(error)
+    worker = threading.Thread(target=run)
+    worker.start()
+    try:
+        assert posted.wait(1), errors
+        ed.worker.commit_pending()
+        worker.join(1)
+        assert not worker.is_alive()
+        assert not errors
+        assert ed.text == ("size Д" if manual else "привіт ")
+        assert provider_threads and all(ident != owner for ident in provider_threads)
+        ed.type("e")
+        assert ed.text == ("size Ду" if manual else "привіт у")
+    finally:
+        ed.worker.commit_pending()
+        worker.join(1)
+
+
+def test_editor_accessible_fragment_is_not_autocorrected(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+    ed = editor("prefix")
+    def context(read_text=False, *, allow_accessibility=True):
+        return ed.context(read_text) if allow_accessibility else InputContext(1, 2)
+    monkeypatch.setattr(ed.hooks, "get_input_context", context)
+    ed.mouse._reset_input_context()
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "prefixghbdsn "
+
+
+def test_editor_input_after_accessibility_preflight_cancels_replacement(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+    ed = editor()
+    def context(read_text=False, *, allow_accessibility=True):
+        return ed.context(read_text) if allow_accessibility else InputContext(1, 2)
+    monkeypatch.setattr(ed.hooks, "get_input_context", context)
+    ed.type("ghbdsn ")
+    def dispatch(commit):
+        ed.type("size L")
+        commit()
+    monkeypatch.setattr(ed.worker, "_dispatch_commit", dispatch)
+    ed.drain()
+    assert ed.text == "ghbdsn size L"
+
+
 def test_editor_dispatch_rejects_new_input_before_commit(editor, monkeypatch):
     ed = editor()
     from qwasda.hooks import CorrectionWorker
@@ -432,7 +511,7 @@ def test_editor_selection_change_cancels_manual_range(editor, monkeypatch):
     ed = editor()
     ed.type("size L")
     ed.double_ctrl()
-    monkeypatch.setattr(ed.hooks, "get_input_context", lambda read=False: InputContext(1, 2, ed.text, 0, 4))
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda read=False, **kw: InputContext(1, 2, ed.text, 0, 4))
     ed.drain()
     assert ed.text == "size L"
 
@@ -441,7 +520,7 @@ def test_editor_unavailable_focus_cancels_manual_range(editor, monkeypatch):
     ed = editor()
     ed.type("size L")
     ed.double_ctrl()
-    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: None)
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args, **kw: None)
     ed.drain()
     assert ed.text == "size L"
 
@@ -451,7 +530,7 @@ def test_editor_opaque_context_skips_destructive_replacement(editor, monkeypatch
     ed = editor()
     ed.type("size L")
     ed.double_ctrl()
-    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: InputContext(1, 2))
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args, **kw: InputContext(1, 2))
     ed.drain()
     assert ed.text == "size L"
 
@@ -460,7 +539,7 @@ def test_editor_temporarily_unreadable_hook_context_does_not_disable_auto(editor
     from qwasda.win32 import InputContext
     ed = editor()
     # A field may not answer while its physical key is still inside the hook.
-    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: InputContext(1, 2))
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args, **kw: InputContext(1, 2))
     ed.type("ghbdsn ")
     monkeypatch.setattr(ed.hooks, "get_input_context", ed.context)
     ed.drain()
@@ -473,7 +552,7 @@ def test_editor_hook_snapshot_lag_does_not_disable_auto(editor, monkeypatch):
     ed = editor()
     ed.type("ghbdsn")
     # The preceding physical letter has not yet been handled by the editor.
-    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: InputContext(1, 2, "ghbds", 5, 5))
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args, **kw: InputContext(1, 2, "ghbds", 5, 5))
     ed.key(0x20)
     monkeypatch.setattr(ed.hooks, "get_input_context", ed.context)
     ed.drain()
@@ -484,7 +563,7 @@ def test_editor_deferred_context_still_rejects_fragment(editor, monkeypatch):
     from qwasda.win32 import InputContext
     ed = editor("prefix")
     ed.mouse._reset_input_context()
-    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: InputContext(1, 2))
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args, **kw: InputContext(1, 2))
     ed.type("ghbdsn ")
     monkeypatch.setattr(ed.hooks, "get_input_context", ed.context)
     ed.drain()
@@ -495,7 +574,7 @@ def test_editor_deferred_context_still_rejects_fragment(editor, monkeypatch):
 def test_editor_unreadable_context_does_not_swallow_enter_or_tab(editor, monkeypatch, separator):
     from qwasda.win32 import InputContext
     ed = editor()
-    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args: InputContext(1, 2))
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args, **kw: InputContext(1, 2))
     ed.type("ghbdsn")
     ed.key(separator)
     ed.drain()
@@ -505,7 +584,7 @@ def test_editor_unreadable_context_does_not_swallow_enter_or_tab(editor, monkeyp
 def test_editor_browser_context_preserves_auto_and_manual(editor, monkeypatch):
     from qwasda.win32 import InputContext
     ed = editor()
-    def browser_context(read_text=False):
+    def browser_context(read_text=False, **_kwargs):
         context = ed.context(read_text)
         return InputContext(context.foreground, context.focus, context.text,
                             context.start, context.end, (42, 3))
@@ -526,7 +605,7 @@ def test_editor_browser_focus_change_with_identical_text_cancels_range(editor, m
     from qwasda.win32 import InputContext
     ed = editor()
     element_id = (42, 3)
-    def context(read_text=False):
+    def context(read_text=False, **_kwargs):
         base = ed.context(read_text)
         return InputContext(base.foreground, base.focus, base.text, base.start, base.end, element_id)
     monkeypatch.setattr(ed.hooks, "get_input_context", context)
@@ -575,6 +654,25 @@ def test_native_reader_returns_text_and_selection(monkeypatch, control_class):
         return True
     monkeypatch.setattr(win32.user32, "SendMessageTimeoutW", message)
     assert win32.get_input_context(True) == win32.InputContext(1, 2, "size L", 6, 6)
+
+
+@pytest.mark.parametrize("control_class", ["Edit", "OpaqueControl"])
+def test_hook_reader_never_falls_back_to_accessibility(monkeypatch, control_class):
+    import ctypes
+    from qwasda import win32
+    monkeypatch.setattr(win32.user32, "GetForegroundWindow", lambda: 1)
+    monkeypatch.setattr(win32.user32, "GetWindowThreadProcessId", lambda *args: 7)
+    def gui_info(tid, pointer):
+        ctypes.cast(pointer, ctypes.POINTER(win32.GUITHREADINFO)).contents.hwndFocus = 2
+        return True
+    monkeypatch.setattr(win32.user32, "GetGUIThreadInfo", gui_info)
+    monkeypatch.setattr(win32, "fg_class", lambda hwnd: control_class)
+    monkeypatch.setattr(win32.user32, "GetWindowLongW", lambda *args: 0)
+    monkeypatch.setattr(win32.user32, "SendMessageTimeoutW", lambda *args: 0)
+    def forbidden(context):
+        pytest.fail("The hook reader must not wait for an accessibility provider")
+    monkeypatch.setattr(win32, "_accessible_input_context", forbidden)
+    assert win32.get_input_context(True, allow_accessibility=False) == win32.InputContext(1, 2)
 
 
 def test_native_reader_unknown_control_never_reports_empty_text(monkeypatch):
@@ -1667,7 +1765,7 @@ def test_keyboard_hook_suppresses_enter_until_word_is_checked(monkeypatch):
         get_layout_func=MagicMock(return_value=LANG_ENGLISH),
     )
     hook._typed_scans = [(0x19, True), (0x26, False), (0x21, False)]
-    monkeypatch.setattr("qwasda.hooks.get_input_context", lambda *args: InputContext(1, 2, "Plf", 3, 3))
+    monkeypatch.setattr("qwasda.hooks.get_input_context", lambda *args, **kw: InputContext(1, 2, "Plf", 3, 3))
     monkeypatch.setattr(hook, "_foreground_changed", lambda: False)
     monkeypatch.setattr("qwasda.hooks._call_next_hook", lambda *args: 0)
     event = KBDLLHOOKSTRUCT(vkCode=VK_RETURN, scanCode=0x1C, flags=0, time=0)

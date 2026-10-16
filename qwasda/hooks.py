@@ -448,7 +448,8 @@ class CorrectionWorker:
                     self._do_manual(task)
                 else:
                     self._do_auto(task)
-            except _StaleReplacement:
+            except _StaleReplacement as error:
+                self._logger.info("Correction skipped: %s", error)
                 self._pending_corrections.clear()
                 self._clear_deferred_prefix()
                 self.clear_autocorrect_undo()
@@ -672,8 +673,7 @@ class CorrectionWorker:
         if len(expected) != strip_len:
             raise _StaleReplacement("Replacement exceeds observed input")
 
-        def commit() -> None:
-            context = get_input_context(True)
+        def validate(context: InputContext | None) -> None:
             if context is None or context.identity != task.context.identity:
                 raise _StaleReplacement("Focus changed")
             if context.text is None:
@@ -684,7 +684,7 @@ class CorrectionWorker:
                 raise _StaleReplacement("Focused text element changed")
             if task.caret is not None and context.start != task.caret:
                 raise _StaleReplacement("Caret moved outside the observed range")
-            if task.caret is None and not task.require_boundary:
+            if task.caret is None and not task.require_boundary and not task.is_manual:
                 raise _StaleReplacement("No observed caret position")
             if context.start < strip_len or context.text[context.start - strip_len:context.start] != expected:
                 raise _StaleReplacement("Visible suffix differs from observed input")
@@ -698,18 +698,38 @@ class CorrectionWorker:
                     raise _StaleReplacement("Observed range is part of an existing word")
             if self.get_seq() != task.seq or task.generation != self._context_generation:
                 raise _StaleReplacement("Input changed before commit")
+
+        # UIA providers may require the hook/message thread to pump messages.
+        # Never wait for COM/provider replies on that thread (or in its LL
+        # callback). Read and validate on the worker before scheduling input.
+        context = get_input_context(True)
+        validate(context)
+
+        def current_context() -> InputContext | None:
+            current = get_input_context(True, allow_accessibility=False)
+            if current is None or current.identity != task.context.identity:
+                raise _StaleReplacement("Focus changed")
+            if current.text is not None:
+                validate(current)
+                if (context.text, context.start, context.end) != (current.text, current.start, current.end):
+                    raise _StaleReplacement("Editor changed before commit")
+            if self.get_seq() != task.seq or task.generation != self._context_generation:
+                raise _StaleReplacement("Input changed before commit")
+            return current
+
+        def commit() -> None:
+            current_context()
             previous_layout = self.get_layout(True)
             set_foreground_layout(target)
             # Layout activation can pump messages. Check focus and sequence
             # again, immediately before the single atomic input batch.
-            current = get_input_context(True)
-            if (current is None or current.identity != task.context.identity
-                    or self.get_seq() != task.seq or task.generation != self._context_generation
-                    or (context.text, context.start, context.end, context.element_id)
-                        != (current.text, current.start, current.end, current.element_id)):
+            try:
+                current_context()
+            except _StaleReplacement:
+                current = get_input_context()
                 if current is not None and current.identity == task.context.identity:
                     set_foreground_layout(previous_layout)
-                raise _StaleReplacement("Input changed during layout activation")
+                raise
             vk, shifted = separator
             final_key = separator if vk in (VK_RETURN, VK_TAB) else (0, False)
             payload = text if final_key[0] else text + self._separator_text(vk, shifted)
@@ -1179,7 +1199,7 @@ class KeyboardHook:
         else:
             get_seq = getattr(self.worker, "get_seq", None)
             seq = get_seq() if callable(get_seq) else 0
-        context = get_input_context(True)
+        context = get_input_context(True, allow_accessibility=False)
         source = self.worker._scans_to_layout(scans, layout)
         snapshot_current = (context is not None and context.text is not None
                             and context.start is not None and context.start == context.end)
@@ -1218,7 +1238,7 @@ class KeyboardHook:
     def manual_task(self) -> CorrectionTask:
         layout = self._phrase_layout or self.get_layout(True)
         phrase = self.phrase_buffer.copy()
-        context = get_input_context(True)
+        context = get_input_context(True, allow_accessibility=False)
         return CorrectionTask([], layout, 0, False, self.worker.get_seq(), is_manual=True,
                               phrase=phrase, context=context,
                               history=self.worker._segments_text(self.worker._render_phrase(phrase, layout)),
@@ -1374,7 +1394,7 @@ class KeyboardHook:
                 self.caret_guard.on_nav()
             if not self._typed_scans:
                 self._word_layout = self.get_layout(True)
-                context = get_input_context(True)
+                context = get_input_context(True, allow_accessibility=False)
                 self._word_context_unknown = context is None or context.text is None
                 if (context is not None and context.text is not None
                         and context.start is not None and context.start == context.end):
