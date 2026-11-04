@@ -2132,3 +2132,104 @@ def test_mouse_click_with_stale_typed_context_requires_caret_evidence():
     assert phrase_buffer.copy() == []
     caret_guard.on_nav.assert_called_once_with()
     caret_guard.on_focus_change.assert_not_called()
+
+
+# =============================================================================
+# Regression tests from the 2026-11 audit (F1-F5)
+#
+# These tests intentionally describe the expected user-visible behaviour and
+# currently fail on HEAD 497e8b9.  Production code is not changed here.
+# =============================================================================
+
+
+def test_pending_batch_does_not_drop_suppressed_enter(editor):
+    """F1: a suppressed Enter must not disappear when the next word races."""
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)  # the hook swallows Enter until the word is checked
+    ed.type("xfc")  # the worker has not processed the Enter task yet
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442\n\u0447\u0430\u0441 "
+    assert ed.worker._pending_corrections == []
+
+
+def test_pending_batch_preserves_ukrainian_single_letter(editor):
+    """F2: a valid single-letter Ukrainian word must survive a pending batch."""
+    from qwasda.win32 import LANG_UKRAINIAN
+
+    ed = editor()
+    ed.layout = LANG_UKRAINIAN
+    ed.type("hello ")  # read as "руддщ", auto-corrected to English "hello"
+    ed.type("z ")  # read as the valid Ukrainian word "я"
+    ed.drain()
+
+    assert ed.text == "hello \u044f "
+
+
+@pytest.mark.parametrize(
+    "vk,scan,char",
+    [
+        (0xBC, 0x33, ","),
+        (0xBE, 0x34, "."),
+        (0xBA, 0x27, ";"),
+    ],
+)
+def test_manual_conversion_preserves_ascii_punctuation(editor, vk, scan, char):
+    """F3: manual conversion must not turn ASCII punctuation into letters."""
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(vk, scan=scan)
+    ed.double_ctrl()
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442" + char
+
+
+@pytest.mark.parametrize(
+    "vk,scan,shifted,char",
+    [
+        (0xBF, 0x35, False, "."),
+        (0xBF, 0x35, True, ","),
+        (0x37, 0x08, True, "?"),
+        (0x34, 0x05, True, ";"),
+        (0x36, 0x07, True, ":"),
+    ],
+)
+def test_autocorrect_after_layout_specific_punctuation(
+    editor, vk, scan, shifted, char
+):
+    """F4: the separator must match the character the layout actually types."""
+    from qwasda.win32 import LANG_UKRAINIAN
+
+    ed = editor()
+    ed.layout = LANG_UKRAINIAN
+    ed.type("hello")
+    ed.key(vk, scan=scan, shifted=shifted)
+    ed.insert(char)
+    ed.drain()
+
+    assert ed.text == "hello" + char
+
+
+@pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
+def test_undo_after_autocorrect_enter_in_multiline(editor, line_ending):
+    """F5: undo must work when the native editor stores CRLF line endings."""
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    original_inject = ed.inject_key
+    ed.inject_key = (
+        lambda vk: ed.insert(line_ending) if vk == VK_RETURN else original_inject(vk)
+    )
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.drain()
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442" + line_ending
+
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "ghbdsn" + line_ending
