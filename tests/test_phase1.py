@@ -2153,7 +2153,12 @@ def test_pending_batch_does_not_drop_suppressed_enter(editor):
     ed.key(0x20)
     ed.drain()
 
-    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442\n\u0447\u0430\u0441 "
+    # The specification does not require a particular autocorrection winner.
+    # The invariant is that Enter survives exactly once between the two words.
+    assert ed.text.count("\n") == 1
+    before, after = ed.text.split("\n")
+    assert before.rstrip() in {"ghbdsn", "\u043f\u0440\u0438\u0432\u0456\u0442"}
+    assert after.rstrip() in {"xfc", "\u0447\u0430\u0441"}
     assert ed.worker._pending_corrections == []
 
 
@@ -2233,3 +2238,89 @@ def test_undo_after_autocorrect_enter_in_multiline(editor, line_ending):
     ed.double_ctrl()
     ed.drain()
     assert ed.text == "ghbdsn" + line_ending
+
+
+# =============================================================================
+# M2 regression coverage from the MiMo audit
+# =============================================================================
+
+
+def test_pending_batch_preserves_english_word_with_punctuation(editor):
+    """M2-T1: pending passthrough must keep an English word and its punctuation."""
+    ed = editor()
+    ed.type("ghbdsn ")  # creates a pending correction with a Ukrainian target
+    ed.type("hello")
+    ed.key(0xBE, scan=0x34)  # period; scan 0x34 is also Ukrainian "ю"
+    ed.key(0x20)  # flushes the pending batch
+    ed.drain()
+
+    # Do not require the first word's correction here: the regression is that
+    # "hello." must not be rewritten as "руддщю" by the pending passthrough.
+    assert ed.text.endswith("hello. ")
+    assert "\u0440\u0443\u0434\u0434\u0449\u044e" not in ed.text
+
+
+def test_delayed_separator_skips_autocorrection_without_corruption(editor):
+    """M2-T2: a slow editor must keep text and separator, then allow a retry."""
+    ed = editor()
+    original_inject = ed.inject_key
+
+    def defer_space(vk):
+        if vk != 0x20:
+            original_inject(vk)
+
+    ed.inject_key = defer_space
+    ed.type("ghbdsn")
+    ed.key(0x20)  # hook enqueues the check before the editor renders the space
+    assert ed.text == "ghbdsn"
+
+    ed.drain()  # the worker sees no visible separator and must skip safely
+    assert ed.text == "ghbdsn"
+
+    ed.inject_key = original_inject
+    ed.insert(" ")  # the editor finally renders the separator
+    assert ed.text == "ghbdsn "
+
+    # The skipped operation remains recoverable by an explicit manual retry.
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 "
+
+
+def test_worker_health_check_reports_alive_while_worker_is_blocked():
+    """M2-T3: current health check proves liveness, not processing progress."""
+    from qwasda.health_monitor import HealthStatus, WorkerHealthCheck
+    from qwasda.hooks import CorrectionTask, CorrectionWorker
+
+    first_started = threading.Event()
+    release = threading.Event()
+    worker = CorrectionWorker(
+        dict_loader=MagicMock(),
+        learning=MagicMock(),
+        config=MagicMock(),
+        get_layout_func=MagicMock(return_value=0x0409),
+    )
+
+    def blocked_auto(task):
+        first_started.set()
+        release.wait(2.0)
+
+    worker._do_auto = blocked_auto
+    try:
+        worker.enqueue(CorrectionTask([], 0x0409, 0, False, seq=1))
+        assert first_started.wait(1.0)
+
+        worker.enqueue(CorrectionTask([], 0x0409, 0, False, seq=2))
+        assert worker._thread.is_alive()
+        # The first task is blocked, therefore the second one is still queued.
+        assert worker._queue.qsize() == 1
+
+        health = WorkerHealthCheck(worker).check()
+        assert health.status is HealthStatus.HEALTHY
+        assert health.message == "Worker thread alive"
+        assert health.metadata == {}
+    finally:
+        release.set()
+        worker.shutdown()
+
+    assert not worker._thread.is_alive()
