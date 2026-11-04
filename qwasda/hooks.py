@@ -176,28 +176,46 @@ class CaretGuard:
     might be editing existing text. Suppress auto-correct until word boundary.
     """
 
-    __slots__ = ("_suppressed",)
+    __slots__ = ("_suppressed", "_swallowed_separator")
 
     def __init__(self) -> None:
         self._suppressed = False
+        self._swallowed_separator = False
 
     def on_nav(self) -> None:
         self._suppressed = True
+        self._swallowed_separator = False
 
     def on_word_break(self) -> bool:
-        """Returns True if suppression was active; clears it."""
-        result = self._suppressed
+        """Returns True if suppression was active; clears it.
+
+        A separator swallowed by this application is not user navigation:
+        the next boundary must still be checked so the pending batch can be
+        flushed and the swallowed key can be replayed in order.
+        """
+        result = self._suppressed and not self._swallowed_separator
         self._suppressed = False
+        self._swallowed_separator = False
         return result
+
+    def on_swallowed_separator(self) -> None:
+        """Remember that the missing key, not navigation, moved the caret."""
+        self._suppressed = True
+        self._swallowed_separator = True
 
     def on_focus_change(self) -> None:
         # A new focus may be an empty field or the middle of existing text.
         # The first letter can release this guard using actual caret context.
         self._suppressed = True
+        self._swallowed_separator = False
 
     @property
     def suppressed(self) -> bool:
         return self._suppressed
+
+    @property
+    def swallowed_separator(self) -> bool:
+        return self._swallowed_separator
 
 
 # =============================================================================
@@ -293,6 +311,11 @@ class _StaleReplacement(Exception):
     """The prepared range no longer belongs to the current input context."""
 
 
+# (visible length, replacement text, target layout, separator vk,
+#  separator shifted, separator already visible, visible source text)
+_PendingCorrection = tuple[int, str, int, int, bool, bool, str]
+
+
 @dataclass
 class _CommitRequest:
     callback: Callable[[], None]
@@ -337,12 +360,12 @@ class CorrectionWorker:
         self._correcting = False
         self._input_seq = 0
         self._context_generation = 0
-        self._pending_corrections: list[tuple[int, str, int, int, bool]] = []
+        self._pending_corrections: list[_PendingCorrection] = []
         # A phrase may begin with a word that is valid in both layouts (for
         # example ``ye`` in English and ``ну`` in Ukrainian).  Keep that
         # unresolved prefix until a later unambiguous correction or an actual
         # layout change supplies context, then rewrite the prefix as one batch.
-        self._deferred_prefix: list[tuple[int, str, int, int, bool]] = []
+        self._deferred_prefix: list[_PendingCorrection] = []
         self._deferred_source_layout: int | None = None
         self._deferred_target_layout: int | None = None
         self._deferred_has_source_mismatch = False
@@ -423,6 +446,15 @@ class CorrectionWorker:
         """Apply hook-originated invalidations while the worker owns its lock."""
         if self._clear_pending_requested.is_set():
             self._clear_pending_requested.clear()
+            dropped = self._undelivered_separators(self._pending_corrections)
+            if dropped:
+                # The focus/context changed while a key was still swallowed.
+                # Replaying it into the new target would be unsafe.
+                self._logger.warning(
+                    "Pending correction discarded: %d swallowed separator(s) "
+                    "could not be replayed safely",
+                    dropped,
+                )
             self._pending_corrections.clear()
             self._clear_deferred_prefix()
         if self._clear_undo_requested.is_set():
@@ -437,6 +469,15 @@ class CorrectionWorker:
         self._deferred_source_layout = None
         self._deferred_target_layout = None
         self._deferred_has_source_mismatch = False
+
+    @staticmethod
+    def _undelivered_separators(entries: list[_PendingCorrection]) -> int:
+        """Count swallowed Enter/Tab keys that no commit has replayed yet."""
+        return sum(
+            1
+            for entry in entries
+            if entry[3] in (VK_RETURN, VK_TAB) and not entry[5]
+        )
 
     def _run(self) -> None:
         while True:
@@ -486,6 +527,10 @@ class CorrectionWorker:
         with self._lock:
             self._consume_async_controls_locked()
             if task.generation != self._context_generation:
+                if task.separator_suppressed:
+                    self._logger.info(
+                        "Swallowed separator dropped after a context change"
+                    )
                 return
             if self._correcting:
                 return
@@ -537,7 +582,15 @@ class CorrectionWorker:
             if self._input_seq != task.seq:
                 if converted is not None and target is not None:
                     self._pending_corrections.append(
-                        (len(task.scans), converted, target, task.sep_vk, task.sep_shifted)
+                        (
+                            len(task.scans),
+                            converted,
+                            target,
+                            task.sep_vk,
+                            task.sep_shifted,
+                            not task.separator_suppressed,
+                            self._scans_to_layout(task.scans, task.layout),
+                        )
                     )
                 elif self._pending_corrections:
                     # Keep the pending range contiguous.  Once the first word
@@ -555,6 +608,25 @@ class CorrectionWorker:
                             pending_target,
                             task.sep_vk,
                             task.sep_shifted,
+                            not task.separator_suppressed,
+                            self._scans_to_layout(task.scans, task.layout),
+                        )
+                    )
+                elif task.separator_suppressed and task.sep_vk:
+                    # The user typed past this word before it could be
+                    # corrected.  Keep the swallowed key instead of dropping
+                    # it: the next boundary replays it together with the
+                    # visible text, so the key order stays intact.
+                    source = self._scans_to_layout(task.scans, task.layout)
+                    self._pending_corrections.append(
+                        (
+                            len(task.scans),
+                            source,
+                            task.layout,
+                            task.sep_vk,
+                            task.sep_shifted,
+                            False,
+                            source,
                         )
                     )
                 else:
@@ -627,7 +699,7 @@ class CorrectionWorker:
 
     def _replace_batch(
         self,
-        pending: list[tuple[int, str, int, int, bool]],
+        pending: list[_PendingCorrection],
         cur_len: int,
         cur_text: str,
         cur_target: int,
@@ -636,13 +708,41 @@ class CorrectionWorker:
         cur_sep_visible: bool = True,
     ) -> None:
         total_bs = (1 if cur_sep_vk and cur_sep_visible else 0) + cur_len
-        for orig_len, _, _, psep_vk, _ in pending:
-            total_bs += orig_len + (1 if psep_vk else 0)
+        text_parts: list[str] = []
+        source_parts: list[str] = []
+        for orig_len, ptext, _, psep_vk, psep_shifted, psep_visible, psource in pending:
+            # A swallowed separator is not on screen yet, but its replacement
+            # text still has to contain it, so it is delivered exactly once.
+            total_bs += orig_len + (1 if psep_vk and psep_visible else 0)
+            text_parts.append(ptext + self._separator_text(psep_vk, psep_shifted))
+            source_parts.append(
+                psource + (self._separator_text(psep_vk, psep_shifted) if psep_visible else "")
+            )
 
-        text = "".join(ptext + self._separator_text(psep_vk, psep_shifted)
-                       for _, ptext, _, psep_vk, psep_shifted in pending)
-        self._commit_replace(total_bs, text + cur_text, cur_target,
-                             (cur_sep_vk, cur_sep_shifted))
+        task = self._active_task
+        cur_visible_len = cur_len + (1 if cur_sep_vk and cur_sep_visible else 0)
+        cur_source = task.history[-cur_visible_len:] if task and task.history else ""
+        source_parts.append(cur_source)
+
+        text = "".join(text_parts)
+        try:
+            self._commit_replace(
+                total_bs,
+                text + cur_text,
+                cur_target,
+                (cur_sep_vk, cur_sep_shifted),
+                source="".join(source_parts),
+            )
+        except _StaleReplacement as error:
+            dropped = self._undelivered_separators(pending)
+            if dropped:
+                self._logger.warning(
+                    "Swallowed separator not replayed because the replacement "
+                    "became stale (%d key(s)): %s",
+                    dropped,
+                    error,
+                )
+            raise
 
     @staticmethod
     def _separator_text(vk: int, shifted: bool = False) -> str:
@@ -803,6 +903,12 @@ class CorrectionWorker:
                 return
             self._correcting = True
             self._active_task = task
+            dropped = self._undelivered_separators(self._pending_corrections)
+            if dropped:
+                self._logger.warning(
+                    "Manual conversion discarded %d swallowed separator(s)",
+                    dropped,
+                )
             self._pending_corrections.clear()
             self._clear_deferred_prefix()
 
@@ -932,7 +1038,17 @@ class CorrectionWorker:
             # prefix and the confirming word, so keep them in the replacement
             # span.  The next real target-layout word will confirm it.
             if task.layout == target_layout and not task.scans and task.sep_vk:
-                self._deferred_prefix.append((0, "", target_layout, task.sep_vk, task.sep_shifted))
+                self._deferred_prefix.append(
+                    (
+                        0,
+                        "",
+                        target_layout,
+                        task.sep_vk,
+                        task.sep_shifted,
+                        not task.separator_suppressed,
+                        "",
+                    )
+                )
                 return True
 
             if task.layout == source_layout and converted is None:
@@ -956,7 +1072,15 @@ class CorrectionWorker:
                         return False
                     self._deferred_has_source_mismatch = True
                 self._deferred_prefix.append(
-                    (len(task.scans), text, target_layout, task.sep_vk, task.sep_shifted)
+                    (
+                        len(task.scans),
+                        text,
+                        target_layout,
+                        task.sep_vk,
+                        task.sep_shifted,
+                        not task.separator_suppressed,
+                        self._scans_to_layout(task.scans, task.layout),
+                    )
                 )
                 # Bound both retained text and eventual backspace range.
                 if len(self._deferred_prefix) > 64:
@@ -1004,6 +1128,8 @@ class CorrectionWorker:
                 target_layout,
                 task.sep_vk,
                 task.sep_shifted,
+                not task.separator_suppressed,
+                self._scans_to_layout(task.scans, task.layout),
             )
         )
         return True
@@ -1379,6 +1505,7 @@ class KeyboardHook:
             self._typed_scans.clear()
             self._word_layout = None
             if suppress_separator:
+                self.caret_guard.on_swallowed_separator()
                 return 1
             return _call_next_hook(self._hook, nCode, wParam, lParam)
 
@@ -1403,6 +1530,12 @@ class KeyboardHook:
                     right = context.text[pos:pos + 1]
                     if not any(ch.isalnum() or ch in "'’_" for ch in left + right):
                         self.caret_guard.on_word_break()
+                    elif self.caret_guard.swallowed_separator:
+                        # The newline we swallowed is absent from the text, so
+                        # the caret looks as if it were inside the previous
+                        # word. Keep the swallowed-separator state: the next
+                        # boundary must still flush the pending batch.
+                        self.caret_guard.on_swallowed_separator()
                     else:
                         self.caret_guard.on_nav()
                 else:

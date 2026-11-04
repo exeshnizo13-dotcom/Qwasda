@@ -1436,8 +1436,8 @@ def test_pending_correction_keeps_short_middle_word_and_target_layout(monkeypatc
         worker._do_auto(CorrectionTask(scans("ws"), LANG_ENGLISH, 0xBC, False, seq=2))
 
         assert worker._pending_corrections == [
-            (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False),
-            (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False),
+            (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, True, "ntgth"),
+            (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, True, "ws"),
         ]
 
         worker._do_auto(
@@ -1446,8 +1446,8 @@ def test_pending_correction_keeps_short_middle_word_and_target_layout(monkeypatc
 
         batch.assert_called_once_with(
             [
-                (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False),
-                (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False),
+                (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, True, "ntgth"),
+                (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, True, "ws"),
             ],
             4,
             "\u0442\u0443\u0447\u0435",
@@ -1512,7 +1512,7 @@ def test_empty_space_flushes_pending_word_terminated_by_punctuation(monkeypatch)
             CorrectionTask(word_scans, LANG_ENGLISH, 0xBF, True, seq=1)
         )
         assert worker._pending_corrections == [
-            (9, "Здається", LANG_UKRAINIAN, 0xBF, True)
+            (9, "Здається", LANG_UKRAINIAN, 0xBF, True, True, "")
         ]
 
         worker._do_auto(
@@ -1520,7 +1520,7 @@ def test_empty_space_flushes_pending_word_terminated_by_punctuation(monkeypatch)
         )
 
         batch.assert_called_once_with(
-            [(9, "Здається", LANG_UKRAINIAN, 0xBF, True)],
+            [(9, "Здається", LANG_UKRAINIAN, 0xBF, True, True, "")],
             0,
             "",
             LANG_UKRAINIAN,
@@ -1578,9 +1578,9 @@ def test_later_layout_context_converts_ambiguous_phrase_prefix(monkeypatch):
 
         batch.assert_called_once_with(
             [
-                (2, "ну", LANG_UKRAINIAN, 0xBF, True),
-                (0, "", LANG_UKRAINIAN, 0x20, False),
-                (5, "якись", LANG_UKRAINIAN, 0x20, False),
+                (2, "ну", LANG_UKRAINIAN, 0xBF, True, True, "ye"),
+                (0, "", LANG_UKRAINIAN, 0x20, False, True, ""),
+                (5, "якись", LANG_UKRAINIAN, 0x20, False, True, "zrbcm"),
             ],
             3,
             "час",
@@ -2324,3 +2324,229 @@ def test_worker_health_check_reports_alive_while_worker_is_blocked():
         worker.shutdown()
 
     assert not worker._thread.is_alive()
+
+
+# =============================================================================
+# M4 - swallowed Enter/Tab lifecycle
+#
+# A separator swallowed for autocorrection must be delivered exactly once and
+# never into a different focus target.  Autocorrection itself is optional:
+# these tests never require a particular correction winner.
+# =============================================================================
+
+
+def _count_return_keys(ed) -> int:
+    """Count physical VK_RETURN presses delivered to the editor."""
+    from qwasda.win32 import VK_RETURN
+
+    presses = []
+    original = ed.inject_key
+
+    def counting(vk):
+        if vk == VK_RETURN:
+            presses.append(vk)
+        original(vk)
+
+    ed.inject_key = counting
+    ed.return_presses = presses
+    return presses
+
+
+def test_caret_guard_distinguishes_swallowed_separator_from_navigation():
+    from qwasda.hooks import CaretGuard
+
+    guard = CaretGuard()
+    guard.on_swallowed_separator()
+    # The missing key, not user navigation, moved the caret: the next word
+    # boundary must still be checked.
+    assert guard.on_word_break() is False
+
+    guard.on_swallowed_separator()
+    guard.on_nav()
+    assert guard.on_word_break() is True
+
+
+def test_enter_without_race_is_delivered_exactly_once(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    presses = _count_return_keys(ed)
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442\n"
+    assert len(presses) == 1
+    assert ed.worker._pending_corrections == []
+
+
+def test_repeated_enter_is_delivered_once_per_press(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.key(VK_RETURN)
+    ed.drain()
+
+    assert ed.text.count("\n") == 2
+    assert ed.text.split("\n")[0].rstrip() in {"ghbdsn", "\u043f\u0440\u0438\u0432\u0456\u0442"}
+    assert ed.worker._pending_corrections == []
+
+
+def test_swallowed_enter_lands_between_the_raced_words(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.type("xfc")
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text.count("\n") == 1
+    before, after = ed.text.split("\n")
+    assert before.rstrip() in {"ghbdsn", "\u043f\u0440\u0438\u0432\u0456\u0442"}
+    assert after.rstrip() in {"xfc", "\u0447\u0430\u0441"}
+    assert ed.worker._pending_corrections == []
+
+
+def test_swallowed_tab_lands_between_the_raced_words(editor):
+    from qwasda.win32 import VK_TAB
+
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(VK_TAB)
+    ed.type("xfc")
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text.count("\t") == 1
+    before, after = ed.text.split("\t")
+    assert before.rstrip() in {"ghbdsn", "\u043f\u0440\u0438\u0432\u0456\u0442"}
+    assert after.rstrip() in {"xfc", "\u0447\u0430\u0441"}
+    assert ed.worker._pending_corrections == []
+
+
+def test_swallowed_enter_in_multiline_editor(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor(text="first\n")
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.drain()
+
+    assert ed.text.startswith("first\n")
+    assert ed.text.count("\n") == 2
+    assert ed.text.endswith("\u043f\u0440\u0438\u0432\u0456\u0442\n")
+
+
+def test_stale_pending_batch_keeps_text_and_does_not_duplicate_enter(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.type("xfc")
+    ed.key(0x20)
+    # The user edits the text before the worker commits: the prepared range is
+    # stale and must be abandoned without backspacing or replaying anything.
+    ed.text = ed.text + "!"
+    ed.caret = len(ed.text)
+
+    ed.drain()
+
+    assert ed.text == "ghbdsnxfc !"
+    assert "\n" not in ed.text
+    assert ed.worker._pending_corrections == []
+
+
+def test_focus_change_never_replays_swallowed_enter_into_new_target(editor, monkeypatch):
+    from qwasda.win32 import VK_RETURN, InputContext
+
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.type("xfc")
+    ed.key(0x20)
+
+    def other_focus(read_text=False, **_kwargs):
+        return InputContext(99, 2, ed.text if read_text else None,
+                            ed.caret if read_text else None,
+                            ed.caret if read_text else None)
+
+    monkeypatch.setattr(ed.hooks, "get_input_context", other_focus)
+    ed.drain()
+
+    # Deliberate trade-off: a swallowed key is dropped rather than sent into a
+    # window that never received the original key press.
+    assert "\n" not in ed.text
+    assert ed.worker._pending_corrections == []
+
+
+def test_pending_batch_cancelled_by_navigation_does_not_replay_enter(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.type("xfc")
+
+    ed.mouse._reset_input_context()
+    ed.drain()
+
+    assert "\n" not in ed.text
+    assert ed.worker._pending_corrections == []
+
+
+def test_chat_enter_submits_once_without_race(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    submits = []
+    original = ed.inject_key
+
+    def chat_submit(vk):
+        if vk == VK_RETURN:
+            submits.append(ed.text)
+            ed.text = ""
+            ed.caret = 0
+        else:
+            original(vk)
+
+    ed.inject_key = chat_submit
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.drain()
+
+    assert len(submits) == 1
+    assert submits[0].rstrip() in {"ghbdsn", "\u043f\u0440\u0438\u0432\u0456\u0442"}
+
+
+def test_chat_enter_is_never_submitted_twice_during_race(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    submits = []
+    original = ed.inject_key
+
+    def chat_submit(vk):
+        if vk == VK_RETURN:
+            submits.append(ed.text)
+            ed.text = ""
+            ed.caret = 0
+        else:
+            original(vk)
+
+    ed.inject_key = chat_submit
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.type("xfc")
+    ed.key(0x20)
+    ed.drain()
+
+    assert len(submits) <= 1
+    assert ed.text.count("\n") <= 1
+    assert ed.worker._pending_corrections == []
+
+
