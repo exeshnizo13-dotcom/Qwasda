@@ -1486,27 +1486,30 @@ class KeyboardHook:
         # Word break (Space, Enter, Tab)
         if vk in WORD_BREAK_VKS:
             suppressed = self.caret_guard.on_word_break()
-            suppress_separator = False
-            check_unknown = self._word_context_unknown and vk == VK_SPACE
+
+            if vk in (VK_RETURN, VK_TAB):
+                # Enter and Tab perform target-specific actions: newline,
+                # send message, confirm a dialog, close a menu or move focus.
+                # A character inserted later is not equivalent, and replaying
+                # the physical key after the correction would reorder events
+                # and may hit a different window.  Let the real key act now
+                # and skip autocorrection for this boundary instead.
+                self.worker.clear_pending()
+                self.phrase_buffer.clear()
+                self._typed_scans.clear()
+                self._word_layout = None
+                return _call_next_hook(self._hook, nCode, wParam, lParam)
+
+            check_unknown = self._word_context_unknown
             if self.config.auto_correct_enabled and (not suppressed or check_unknown):
                 scans = list(self._typed_scans)
                 layout = self._word_layout or self.get_layout(True)
-                suppress_separator = bool(scans) and vk in (VK_RETURN, VK_TAB)
-                suppress_separator = self._enqueue_auto(
-                    scans, layout, vk, False, suppress_separator,
+                self._enqueue_auto(
+                    scans, layout, vk, False, False,
                     require_boundary=self._word_context_unknown)
-            # Enter can submit a message.  Never keep it in the manual
-            # conversion buffer: replaying a stale phrase would replay Enter
-            # and could send the preceding message again.
-            if vk == VK_RETURN:
-                self.phrase_buffer.clear()
-            else:
-                self.phrase_buffer.add_sep(vk)
+            self.phrase_buffer.add_sep(vk)
             self._typed_scans.clear()
             self._word_layout = None
-            if suppress_separator:
-                self.caret_guard.on_swallowed_separator()
-                return 1
             return _call_next_hook(self._hook, nCode, wParam, lParam)
 
         # Letter keys (by scan code)

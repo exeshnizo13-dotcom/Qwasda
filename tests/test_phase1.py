@@ -28,6 +28,13 @@ class _Editor:
         self.layout = LANG_ENGLISH
         self.shifted = False
         self.tasks = []
+        # M4.2 harness: distinguish a key that reached the application from a
+        # character inserted by a replacement, and let a test model the real
+        # action of Enter/Tab (submit, confirm, focus move) instead of text.
+        self.physical_keys = []
+        self.injected_keys = []
+        self.replacements = []
+        self.key_effect = None
         self.scan_by_char = {ch: scan for scan, ch in SCAN_ENG.items()}
         self.read = {LANG_ENGLISH: scans_to_eng, 0x0422: scans_to_ukr}
         self.worker = hooks.CorrectionWorker(
@@ -68,6 +75,7 @@ class _Editor:
                             self.caret if read_text else None, self.caret if read_text else None)
 
     def replace(self, count, text, separator=(0, False)):
+        self.replacements.append((text, separator[0]))
         self.backspaces(count)
         self.insert(text)
         if separator[0]:
@@ -86,6 +94,9 @@ class _Editor:
         self.caret = start
 
     def inject_key(self, vk):
+        self.injected_keys.append(vk)
+        if self.key_effect is not None and self.key_effect(vk):
+            return
         self.insert({0x20: " ", 0x0D: "\n", 0x09: "\t"}.get(vk, ""))
 
     def key(self, vk, scan=0, shifted=False, up=False):
@@ -96,6 +107,7 @@ class _Editor:
                                        self.ctypes.addressof(event))
         if up or handled == 1:
             return
+        self.physical_keys.append(vk)
         if vk == 0x08:
             self.backspaces(1)
         elif vk == 0x24:
@@ -1740,12 +1752,12 @@ def test_keyboard_hook_enqueues_empty_space_after_punctuation(monkeypatch):
     worker.reserve_input.assert_not_called()
 
 
-def test_keyboard_hook_suppresses_enter_until_word_is_checked(monkeypatch):
+def test_keyboard_hook_never_suppresses_enter_and_skips_correction(monkeypatch):
     import ctypes
 
     from qwasda import LANG_ENGLISH
     from qwasda.hooks import DoubleTapDetector, KeyboardHook
-    from qwasda.win32 import InputContext, KBDLLHOOKSTRUCT, VK_RETURN, WM_KEYDOWN
+    from qwasda.win32 import KBDLLHOOKSTRUCT, VK_RETURN, WM_KEYDOWN
 
     worker = MagicMock()
     worker._correcting = False
@@ -1765,18 +1777,17 @@ def test_keyboard_hook_suppresses_enter_until_word_is_checked(monkeypatch):
         get_layout_func=MagicMock(return_value=LANG_ENGLISH),
     )
     hook._typed_scans = [(0x19, True), (0x26, False), (0x21, False)]
-    monkeypatch.setattr("qwasda.hooks.get_input_context", lambda *args, **kw: InputContext(1, 2, "Plf", 3, 3))
     monkeypatch.setattr(hook, "_foreground_changed", lambda: False)
     monkeypatch.setattr("qwasda.hooks._call_next_hook", lambda *args: 0)
     event = KBDLLHOOKSTRUCT(vkCode=VK_RETURN, scanCode=0x1C, flags=0, time=0)
 
     result = hook._hook_proc(0, WM_KEYDOWN, ctypes.addressof(event))
 
-    assert result == 1
-    task = worker.enqueue.call_args.args[0]
-    assert task.sep_vk == VK_RETURN
-    assert task.separator_suppressed is True
-    assert task.input_reserved is False
+    # M4.2: Enter must reach the application now.  Autocorrection is skipped
+    # instead of being replayed as a character after the key action.
+    assert result == 0
+    worker.enqueue.assert_not_called()
+    worker.clear_pending.assert_called_once_with()
     phrase_buffer.clear.assert_called_once_with()
     phrase_buffer.add_sep.assert_not_called()
 
@@ -2327,38 +2338,31 @@ def test_worker_health_check_reports_alive_while_worker_is_blocked():
 
 
 # =============================================================================
-# M4 - swallowed Enter/Tab lifecycle
+# M4/M4.2 - Enter and Tab semantics
 #
-# A separator swallowed for autocorrection must be delivered exactly once and
-# never into a different focus target.  Autocorrection itself is optional:
-# these tests never require a particular correction winner.
+# The hook never defers Enter or Tab: their action is target-specific (newline,
+# send, confirm, focus move) and a later character insertion is not equivalent.
+# The controlled editor records whether the application received a real key
+# action or only a character from a replacement, so a test cannot pass by
+# inserting "\n"/"\t" instead of delivering the key.  Autocorrection at these
+# boundaries is optional; the tests below do not require a correction winner.
 # =============================================================================
 
 
-def _count_return_keys(ed) -> int:
-    """Count physical VK_RETURN presses delivered to the editor."""
-    from qwasda.win32 import VK_RETURN
+def _physical_key_count(ed, vk: int) -> int:
+    return ed.physical_keys.count(vk)
 
-    presses = []
-    original = ed.inject_key
 
-    def counting(vk):
-        if vk == VK_RETURN:
-            presses.append(vk)
-        original(vk)
-
-    ed.inject_key = counting
-    ed.return_presses = presses
-    return presses
+def _injected_key_count(ed, vk: int) -> int:
+    return ed.injected_keys.count(vk)
 
 
 def test_caret_guard_distinguishes_swallowed_separator_from_navigation():
+    """Defensive worker path: a swallowed key is not user navigation."""
     from qwasda.hooks import CaretGuard
 
     guard = CaretGuard()
     guard.on_swallowed_separator()
-    # The missing key, not user navigation, moved the caret: the next word
-    # boundary must still be checked.
     assert guard.on_word_break() is False
 
     guard.on_swallowed_separator()
@@ -2366,21 +2370,26 @@ def test_caret_guard_distinguishes_swallowed_separator_from_navigation():
     assert guard.on_word_break() is True
 
 
-def test_enter_without_race_is_delivered_exactly_once(editor):
+def test_enter_without_race_reaches_application_exactly_once(editor):
     from qwasda.win32 import VK_RETURN
 
     ed = editor()
-    presses = _count_return_keys(ed)
     ed.type("ghbdsn")
     ed.key(VK_RETURN)
-    ed.drain()
 
-    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442\n"
-    assert len(presses) == 1
+    # The action must happen now, not as a correction scheduled afterwards.
+    assert ed.tasks == []
+    assert ed.text == "ghbdsn\n"
+    assert _physical_key_count(ed, VK_RETURN) == 1
+    assert _injected_key_count(ed, VK_RETURN) == 1
+
+    ed.drain()
+    assert ed.text == "ghbdsn\n"
+    assert ed.replacements == []
     assert ed.worker._pending_corrections == []
 
 
-def test_repeated_enter_is_delivered_once_per_press(editor):
+def test_repeated_enter_reaches_application_once_per_press(editor):
     from qwasda.win32 import VK_RETURN
 
     ed = editor()
@@ -2389,46 +2398,166 @@ def test_repeated_enter_is_delivered_once_per_press(editor):
     ed.key(VK_RETURN)
     ed.drain()
 
-    assert ed.text.count("\n") == 2
-    assert ed.text.split("\n")[0].rstrip() in {"ghbdsn", "\u043f\u0440\u0438\u0432\u0456\u0442"}
+    assert ed.text == "ghbdsn\n\n"
+    assert _physical_key_count(ed, VK_RETURN) == 2
+    assert _injected_key_count(ed, VK_RETURN) == 2
     assert ed.worker._pending_corrections == []
 
 
-def test_swallowed_enter_lands_between_the_raced_words(editor):
+def test_enter_during_race_keeps_order_and_is_not_replayed(editor):
     from qwasda.win32 import VK_RETURN
 
     ed = editor()
     ed.type("ghbdsn")
     ed.key(VK_RETURN)
+    assert ed.text == "ghbdsn\n"
+    assert ed.tasks == []
+
     ed.type("xfc")
     ed.key(0x20)
     ed.drain()
 
     assert ed.text.count("\n") == 1
     before, after = ed.text.split("\n")
-    assert before.rstrip() in {"ghbdsn", "\u043f\u0440\u0438\u0432\u0456\u0442"}
+    # Autocorrection of the commit word is skipped, so its typed text remains.
+    assert before == "ghbdsn"
     assert after.rstrip() in {"xfc", "\u0447\u0430\u0441"}
+    assert _physical_key_count(ed, VK_RETURN) == 1
+    assert _injected_key_count(ed, VK_RETURN) == 1
+    assert all("\n" not in text for text, _separator in ed.replacements)
     assert ed.worker._pending_corrections == []
 
 
-def test_swallowed_tab_lands_between_the_raced_words(editor):
+def test_tab_during_race_moves_focus_without_inserting_a_tab(editor):
     from qwasda.win32 import VK_TAB
 
     ed = editor()
+    focus_moves = []
+
+    def focus_effect(vk):
+        if vk != VK_TAB:
+            return False
+        focus_moves.append(vk)
+        return True
+
+    ed.key_effect = focus_effect
     ed.type("ghbdsn")
     ed.key(VK_TAB)
+    assert focus_moves == [VK_TAB]
+    assert ed.tasks == []
+    assert ed.text == "ghbdsn"
+    assert "\t" not in ed.text
+
     ed.type("xfc")
     ed.key(0x20)
     ed.drain()
 
-    assert ed.text.count("\t") == 1
-    before, after = ed.text.split("\t")
-    assert before.rstrip() in {"ghbdsn", "\u043f\u0440\u0438\u0432\u0456\u0442"}
-    assert after.rstrip() in {"xfc", "\u0447\u0430\u0441"}
+    assert focus_moves == [VK_TAB]
+    assert _physical_key_count(ed, VK_TAB) == 1
+    assert _injected_key_count(ed, VK_TAB) == 1
+    assert all(separator != VK_TAB for _text, separator in ed.replacements)
     assert ed.worker._pending_corrections == []
 
 
-def test_swallowed_enter_in_multiline_editor(editor):
+def test_enter_submits_a_message_once_and_never_inserts_a_newline(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    submitted = []
+
+    def chat_effect(vk):
+        if vk != VK_RETURN:
+            return False
+        submitted.append(ed.text)
+        ed.text = ""
+        ed.caret = 0
+        return True
+
+    ed.key_effect = chat_effect
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.drain()
+
+    assert submitted == ["ghbdsn"]
+    assert ed.text == ""
+    assert ed.replacements == []
+    assert _physical_key_count(ed, VK_RETURN) == 1
+    assert _injected_key_count(ed, VK_RETURN) == 1
+
+
+def test_chat_enter_submits_once_even_with_queued_correction(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    submitted = []
+
+    def chat_effect(vk):
+        if vk != VK_RETURN:
+            return False
+        submitted.append(ed.text)
+        ed.text = ""
+        ed.caret = 0
+        return True
+
+    ed.key_effect = chat_effect
+    ed.type("ghbdsn")
+    ed.key(0x20)  # queued correction for the first word
+    ed.type("xfc")
+    ed.key(VK_RETURN)
+    ed.drain()
+
+    assert submitted == ["ghbdsn xfc"]
+    assert ed.text == ""
+    assert ed.replacements == []
+    assert _physical_key_count(ed, VK_RETURN) == 1
+    assert _injected_key_count(ed, VK_RETURN) == 1
+
+
+def test_enter_confirms_an_action_once(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    confirmed = []
+
+    def confirm_effect(vk):
+        if vk != VK_RETURN:
+            return False
+        confirmed.append(ed.text)
+        ed.text = ""
+        ed.caret = 0
+        return True
+
+    ed.key_effect = confirm_effect
+    ed.type("ghbdsn")
+    ed.key(VK_RETURN)
+    ed.drain()
+
+    assert confirmed == ["ghbdsn"]
+    assert ed.text == ""
+    assert _physical_key_count(ed, VK_RETURN) == 1
+    assert _injected_key_count(ed, VK_RETURN) == 1
+
+
+def test_enter_discards_queued_correction_instead_of_correcting_after_action(editor):
+    from qwasda.win32 import VK_RETURN
+
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(0x20)  # queues a correction for the first word
+    ed.type("xfc")
+    ed.key(VK_RETURN)  # physical action; queued work must not run afterwards
+
+    assert ed.text == "ghbdsn xfc\n"
+    ed.drain()
+
+    assert ed.text == "ghbdsn xfc\n"
+    assert ed.replacements == []
+    assert _physical_key_count(ed, VK_RETURN) == 1
+    assert _injected_key_count(ed, VK_RETURN) == 1
+    assert ed.worker._pending_corrections == []
+
+
+def test_enter_in_multiline_editor_is_a_real_key(editor):
     from qwasda.win32 import VK_RETURN
 
     ed = editor(text="first\n")
@@ -2436,51 +2565,38 @@ def test_swallowed_enter_in_multiline_editor(editor):
     ed.key(VK_RETURN)
     ed.drain()
 
-    assert ed.text.startswith("first\n")
+    assert ed.text == "first\nghbdsn\n"
     assert ed.text.count("\n") == 2
-    assert ed.text.endswith("\u043f\u0440\u0438\u0432\u0456\u0442\n")
+    assert _physical_key_count(ed, VK_RETURN) == 1
+    assert _injected_key_count(ed, VK_RETURN) == 1
+    assert ed.replacements == []
 
 
-def test_stale_pending_batch_keeps_text_and_does_not_duplicate_enter(editor):
-    from qwasda.win32 import VK_RETURN
+def test_focus_change_with_pending_batch_does_not_replay_into_new_target(
+    editor, monkeypatch
+):
+    from qwasda.win32 import InputContext
 
     ed = editor()
     ed.type("ghbdsn")
-    ed.key(VK_RETURN)
-    ed.type("xfc")
     ed.key(0x20)
-    # The user edits the text before the worker commits: the prepared range is
-    # stale and must be abandoned without backspacing or replaying anything.
-    ed.text = ed.text + "!"
-    ed.caret = len(ed.text)
-
-    ed.drain()
-
-    assert ed.text == "ghbdsnxfc !"
-    assert "\n" not in ed.text
-    assert ed.worker._pending_corrections == []
-
-
-def test_focus_change_never_replays_swallowed_enter_into_new_target(editor, monkeypatch):
-    from qwasda.win32 import VK_RETURN, InputContext
-
-    ed = editor()
-    ed.type("ghbdsn")
-    ed.key(VK_RETURN)
     ed.type("xfc")
     ed.key(0x20)
 
     def other_focus(read_text=False, **_kwargs):
-        return InputContext(99, 2, ed.text if read_text else None,
-                            ed.caret if read_text else None,
-                            ed.caret if read_text else None)
+        return InputContext(
+            99,
+            2,
+            "other" if read_text else None,
+            5 if read_text else None,
+            5 if read_text else None,
+        )
 
     monkeypatch.setattr(ed.hooks, "get_input_context", other_focus)
     ed.drain()
 
-    # Deliberate trade-off: a swallowed key is dropped rather than sent into a
-    # window that never received the original key press.
-    assert "\n" not in ed.text
+    assert ed.text == "ghbdsn xfc "
+    assert ed.replacements == []
     assert ed.worker._pending_corrections == []
 
 
@@ -2491,62 +2607,22 @@ def test_pending_batch_cancelled_by_navigation_does_not_replay_enter(editor):
     ed.type("ghbdsn")
     ed.key(VK_RETURN)
     ed.type("xfc")
+    ed.key(0x20)
 
     ed.mouse._reset_input_context()
     ed.drain()
 
-    assert "\n" not in ed.text
+    assert ed.text.count("\n") == 1
+    assert _physical_key_count(ed, VK_RETURN) == 1
+    assert _injected_key_count(ed, VK_RETURN) == 1
     assert ed.worker._pending_corrections == []
 
 
-def test_chat_enter_submits_once_without_race(editor):
-    from qwasda.win32 import VK_RETURN
-
+def test_space_boundary_still_allows_async_autocorrection(editor):
     ed = editor()
-    submits = []
-    original = ed.inject_key
-
-    def chat_submit(vk):
-        if vk == VK_RETURN:
-            submits.append(ed.text)
-            ed.text = ""
-            ed.caret = 0
-        else:
-            original(vk)
-
-    ed.inject_key = chat_submit
     ed.type("ghbdsn")
-    ed.key(VK_RETURN)
-    ed.drain()
-
-    assert len(submits) == 1
-    assert submits[0].rstrip() in {"ghbdsn", "\u043f\u0440\u0438\u0432\u0456\u0442"}
-
-
-def test_chat_enter_is_never_submitted_twice_during_race(editor):
-    from qwasda.win32 import VK_RETURN
-
-    ed = editor()
-    submits = []
-    original = ed.inject_key
-
-    def chat_submit(vk):
-        if vk == VK_RETURN:
-            submits.append(ed.text)
-            ed.text = ""
-            ed.caret = 0
-        else:
-            original(vk)
-
-    ed.inject_key = chat_submit
-    ed.type("ghbdsn")
-    ed.key(VK_RETURN)
-    ed.type("xfc")
     ed.key(0x20)
     ed.drain()
 
-    assert len(submits) <= 1
-    assert ed.text.count("\n") <= 1
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 "
     assert ed.worker._pending_corrections == []
-
-
