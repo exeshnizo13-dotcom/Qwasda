@@ -61,10 +61,7 @@ class _Editor:
         monkeypatch.setattr(hooks, "_call_next_hook", lambda *args: 0)
         monkeypatch.setattr(hooks.user32, "GetKeyState", lambda vk: 0x8000 if self.shifted and vk == 0x10 else 0)
         monkeypatch.setattr(hooks, "time", MagicMock(time=time.time, monotonic=time.monotonic, sleep=lambda _: None))
-        monkeypatch.setattr(hooks, "send_unicode_string", self.insert)
         monkeypatch.setattr(hooks, "set_foreground_layout", self.set_layout)
-        monkeypatch.setattr(hooks, "send_key", self.inject_key)
-        monkeypatch.setattr(hooks, "send_key_shifted", lambda vk, shift: self.inject_key(vk))
         monkeypatch.setattr(hooks, "get_input_context", self.context)
         monkeypatch.setattr(hooks, "send_replacement", self.replace)
         monkeypatch.setattr(self.worker, "_dispatch_commit", lambda commit: commit())
@@ -1448,8 +1445,8 @@ def test_pending_correction_keeps_short_middle_word_and_target_layout(monkeypatc
         worker._do_auto(CorrectionTask(scans("ws"), LANG_ENGLISH, 0xBC, False, seq=2))
 
         assert worker._pending_corrections == [
-            (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, True, "ntgth"),
-            (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, True, "ws"),
+            (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, "ntgth"),
+            (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, "ws"),
         ]
 
         worker._do_auto(
@@ -1458,15 +1455,14 @@ def test_pending_correction_keeps_short_middle_word_and_target_layout(monkeypatc
 
         batch.assert_called_once_with(
             [
-                (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, True, "ntgth"),
-                (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, True, "ws"),
+                (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, "ntgth"),
+                (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, "ws"),
             ],
             4,
             "\u0442\u0443\u0447\u0435",
             LANG_UKRAINIAN,
             0x20,
             False,
-            True,
         )
     finally:
         worker.shutdown()
@@ -1524,7 +1520,7 @@ def test_empty_space_flushes_pending_word_terminated_by_punctuation(monkeypatch)
             CorrectionTask(word_scans, LANG_ENGLISH, 0xBF, True, seq=1)
         )
         assert worker._pending_corrections == [
-            (9, "Здається", LANG_UKRAINIAN, 0xBF, True, True, "")
+            (9, "Здається", LANG_UKRAINIAN, 0xBF, True, "")
         ]
 
         worker._do_auto(
@@ -1532,13 +1528,12 @@ def test_empty_space_flushes_pending_word_terminated_by_punctuation(monkeypatch)
         )
 
         batch.assert_called_once_with(
-            [(9, "Здається", LANG_UKRAINIAN, 0xBF, True, True, "")],
+            [(9, "Здається", LANG_UKRAINIAN, 0xBF, True, "")],
             0,
             "",
             LANG_UKRAINIAN,
             0x20,
             False,
-            True,
         )
         assert worker._pending_corrections == []
         sleeper.assert_called_once_with(0.03)
@@ -1590,16 +1585,15 @@ def test_later_layout_context_converts_ambiguous_phrase_prefix(monkeypatch):
 
         batch.assert_called_once_with(
             [
-                (2, "ну", LANG_UKRAINIAN, 0xBF, True, True, "ye"),
-                (0, "", LANG_UKRAINIAN, 0x20, False, True, ""),
-                (5, "якись", LANG_UKRAINIAN, 0x20, False, True, "zrbcm"),
+                (2, "ну", LANG_UKRAINIAN, 0xBF, True, "ye"),
+                (0, "", LANG_UKRAINIAN, 0x20, False, ""),
+                (5, "якись", LANG_UKRAINIAN, 0x20, False, "zrbcm"),
             ],
             3,
             "час",
             LANG_UKRAINIAN,
             0x20,
             False,
-            True,
         )
         assert worker._deferred_prefix == []
     finally:
@@ -1790,83 +1784,6 @@ def test_keyboard_hook_never_suppresses_enter_and_skips_correction(monkeypatch):
     worker.clear_pending.assert_called_once_with()
     phrase_buffer.clear.assert_called_once_with()
     phrase_buffer.add_sep.assert_not_called()
-
-
-def test_suppressed_enter_is_replayed_once_after_correction(monkeypatch):
-    from qwasda import LANG_ENGLISH, LANG_UKRAINIAN
-    from qwasda.hooks import CorrectionTask, CorrectionWorker
-    from qwasda.win32 import VK_RETURN
-
-    worker = CorrectionWorker(
-        dict_loader=MagicMock(),
-        learning=MagicMock(),
-        config=MagicMock(min_autocorrect_len=2, min_en_to_uk=2, learning_enabled=False),
-        get_layout_func=MagicMock(return_value=LANG_ENGLISH),
-    )
-    replacement = MagicMock(return_value=("Здається", LANG_UKRAINIAN))
-    replace_single = MagicMock()
-    sleeper = MagicMock()
-    monkeypatch.setattr("qwasda.conversion.autocorrect_replacement", replacement)
-    monkeypatch.setattr(worker, "_replace_single", replace_single)
-    monkeypatch.setattr("qwasda.hooks.time.sleep", sleeper)
-    scans = [(index, False) for index in range(9)]
-
-    try:
-        worker._input_seq = 4
-        worker._do_auto(
-            CorrectionTask(
-                scans,
-                LANG_ENGLISH,
-                VK_RETURN,
-                False,
-                seq=4,
-                separator_suppressed=True,
-            )
-        )
-
-        replace_single.assert_called_once_with(
-            9, "Здається", LANG_UKRAINIAN, VK_RETURN, False
-        )
-        sleeper.assert_not_called()
-    finally:
-        worker.shutdown()
-
-
-def test_suppressed_enter_is_replayed_once_for_valid_word(monkeypatch):
-    from qwasda import LANG_ENGLISH
-    from qwasda.hooks import CorrectionTask, CorrectionWorker
-    from qwasda.win32 import VK_RETURN
-
-    worker = CorrectionWorker(
-        dict_loader=MagicMock(),
-        learning=MagicMock(),
-        config=MagicMock(min_autocorrect_len=2, min_en_to_uk=2),
-        get_layout_func=MagicMock(return_value=LANG_ENGLISH),
-    )
-    send_sep = MagicMock()
-    monkeypatch.setattr(
-        "qwasda.conversion.autocorrect_replacement",
-        lambda *args: (None, None),
-    )
-    monkeypatch.setattr(worker, "_send_sep", send_sep)
-    monkeypatch.setattr("qwasda.hooks.time.sleep", lambda _seconds: None)
-
-    try:
-        worker._input_seq = 5
-        worker._do_auto(
-            CorrectionTask(
-                [(0x23, False), (0x12, False)],
-                LANG_ENGLISH,
-                VK_RETURN,
-                False,
-                seq=5,
-                separator_suppressed=True,
-            )
-        )
-
-        send_sep.assert_called_once_with(VK_RETURN, False)
-    finally:
-        worker.shutdown()
 
 
 def test_keyboard_hook_does_not_reserve_input_at_first_word_boundary():
@@ -2153,14 +2070,14 @@ def test_mouse_click_with_stale_typed_context_requires_caret_evidence():
 # =============================================================================
 
 
-def test_pending_batch_does_not_drop_suppressed_enter(editor):
-    """F1: a suppressed Enter must not disappear when the next word races."""
+def test_pending_batch_after_enter_does_not_drop_the_key(editor):
+    """F1: a physical Enter must survive between two words during a race."""
     from qwasda.win32 import VK_RETURN
 
     ed = editor()
     ed.type("ghbdsn")
-    ed.key(VK_RETURN)  # the hook swallows Enter until the word is checked
-    ed.type("xfc")  # the worker has not processed the Enter task yet
+    ed.key(VK_RETURN)  # Enter acts immediately; it is not swallowed
+    ed.type("xfc")  # the next word races a queued correction
     ed.key(0x20)
     ed.drain()
 
@@ -2232,23 +2149,39 @@ def test_autocorrect_after_layout_specific_punctuation(
 
 
 @pytest.mark.parametrize("line_ending", ["\n", "\r\n"])
-def test_undo_after_autocorrect_enter_in_multiline(editor, line_ending):
-    """F5: undo must work when the native editor stores CRLF line endings."""
+def test_undo_after_autocorrect_space_in_multiline(editor, line_ending):
+    """F5: undo must restore a Space-corrected word in LF and CRLF documents.
+
+    M4.2 changed the contract: Enter performs its physical action immediately
+    and does not trigger autocorrection, so no correction separator can be a
+    line ending.  The reachable multiline scenario is a Space-triggered
+    correction on a later line; undo must not depend on the document's line
+    ending and must not leave a second newline or replacement behind.
+    """
     from qwasda.win32 import VK_RETURN
 
-    ed = editor()
+    ed = editor("first" + line_ending)
     original_inject = ed.inject_key
     ed.inject_key = (
         lambda vk: ed.insert(line_ending) if vk == VK_RETURN else original_inject(vk)
     )
     ed.type("ghbdsn")
-    ed.key(VK_RETURN)
+    ed.key(0x20)
     ed.drain()
-    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442" + line_ending
+    assert ed.text == "first" + line_ending + "\u043f\u0440\u0438\u0432\u0456\u0442 "
+    assert len(ed.replacements) == 1
 
     ed.double_ctrl()
     ed.drain()
-    assert ed.text == "ghbdsn" + line_ending
+    assert ed.text == "first" + line_ending + "ghbdsn "
+    assert len(ed.replacements) == 2  # the correction and its undo
+
+    # Undo settled the word; the following physical Enter must only add its
+    # own line ending and must not schedule another correction or replay.
+    ed.key(VK_RETURN)
+    ed.drain()
+    assert ed.text == "first" + line_ending + "ghbdsn " + line_ending
+    assert len(ed.replacements) == 2
 
 
 # =============================================================================
@@ -2357,17 +2290,18 @@ def _injected_key_count(ed, vk: int) -> int:
     return ed.injected_keys.count(vk)
 
 
-def test_caret_guard_distinguishes_swallowed_separator_from_navigation():
-    """Defensive worker path: a swallowed key is not user navigation."""
+def test_caret_guard_suppresses_the_boundary_after_navigation():
+    """Navigation and focus changes suppress only the next word boundary."""
     from qwasda.hooks import CaretGuard
 
     guard = CaretGuard()
-    guard.on_swallowed_separator()
-    assert guard.on_word_break() is False
-
-    guard.on_swallowed_separator()
     guard.on_nav()
     assert guard.on_word_break() is True
+    assert guard.on_word_break() is False
+
+    guard.on_focus_change()
+    assert guard.on_word_break() is True
+    assert guard.on_word_break() is False
 
 
 def test_enter_without_race_reaches_application_exactly_once(editor):
