@@ -19,6 +19,8 @@ from qwasda.conversion import (  # noqa: E402
     UKRAINIAN_OEM_LETTER_SCANS,
     autocorrect_replacement,
     manual_phrase_suffix,
+    manual_word_learnable,
+    manual_word_text,
 )
 from qwasda import (  # noqa: E402
     LANG_ENGLISH,
@@ -26,6 +28,7 @@ from qwasda import (  # noqa: E402
     LANG_UKRAINIAN,
     VK_RETURN,
     VK_SPACE,
+    VK_TAB,
     CaretGuard,
     DoubleTapDetector,
     SortedWordIndex,
@@ -778,11 +781,166 @@ def test_convert_phrase_uk_to_en_keeps_oem_letter_positions(dicts):
 def test_convert_phrase_en_to_uk_falls_back_without_dictionaries():
     typed = scans("ghbdsn") + [(0x33, False)]
 
+    # Без словників хвіст ``0x33`` — це кома, а не українська «б».
     assert convert_phrase([("w", typed)], LANG_ENGLISH) == (
-        [("text", "привітб")],
+        [("text", "привіт,")],
         7,
         LANG_UKRAINIAN,
     )
+
+
+@pytest.mark.parametrize("state", ["loading", "failed"])
+def test_convert_phrase_en_to_uk_preserves_trailing_punctuation_while_unavailable(
+    state,
+):
+    from qwasda.dicts import DictionaryLoader
+
+    loader = DictionaryLoader(".")
+    loader.dicts_loaded = False
+    loader.state = state
+    typed = scans("ghbdsn") + [(0x33, False)]
+
+    assert manual_word_text(typed, LANG_ENGLISH, loader) == "привіт,"
+
+
+def test_convert_phrase_en_to_uk_without_dictionaries_preserves_ambiguous_leading_oem():
+    typed = [(0x1A, False)] + scans("nj")
+
+    # ``[nj`` could be ``хто``, but without a dictionary the source is safer.
+    assert convert_phrase([("w", typed)], LANG_ENGLISH) == (
+        [("text", "[nj")],
+        len(typed),
+        LANG_UKRAINIAN,
+    )
+
+
+def test_manual_word_text_is_stable_for_oem_punctuation_before_and_after_load(dicts):
+    dict_loader, _learning = _manual_context()
+    typed = scans("ghbdsn") + [(0x27, True)]
+
+    assert manual_word_text(typed, LANG_ENGLISH, dict_loader) == "привіт:"
+
+    dict_loader.dicts_loaded = False
+    assert manual_word_text(typed, LANG_ENGLISH, dict_loader) == "привіт:"
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        (scans("ghbdsn") + [(0x33, False)], False),  # «привіт,» — не ціле слово
+        (scans("ghbdsn"), True),
+        ([(0x1A, False)] + scans("nj"), True),  # «хто» підтверджено словником
+        ([(0x28, False)], False),  # лише пунктуація
+    ],
+)
+def test_manual_word_learnable_only_accepts_safe_words(dicts, typed, expected):
+    dict_loader, _learning = _manual_context()
+
+    assert manual_word_learnable(typed, LANG_ENGLISH, dict_loader) is expected
+
+
+def test_manual_word_learnable_accepts_dictionary_confirmed_oem_word(dicts):
+    dict_loader, _learning = _manual_context()
+    typed = [(0x1A, False)] + scans("nj")  # «хто» є у тестовому словнику
+
+    assert manual_word_learnable(typed, LANG_ENGLISH, dict_loader) is True
+
+
+def test_force_uk_polluted_oem_target_is_not_used(dicts, learned):
+    qwasda.FORCE_UK.add("привітб")
+    typed = scans("ghbdsn") + [(0x33, False)]
+
+    # Старий помилковий запис не повинен перетворювати кому на «б».
+    assert _autocorrect_target(typed, LANG_ENGLISH) == (None, None)
+
+
+def test_force_uk_oem_target_confirmed_by_dictionary_is_used(dicts, learned):
+    qwasda.FORCE_UK.add("п'ять")
+    typed = scans("g") + [(0x29, False)] + scans("znm")
+
+    assert _autocorrect_target(typed, LANG_ENGLISH) == ("п'ять", LANG_UKRAINIAN)
+
+
+def _manual_worker(dict_loader, learning):
+    from qwasda.hooks import CorrectionWorker
+
+    return CorrectionWorker(
+        dict_loader,
+        learning,
+        qwasda._get_config_manager().config,
+        lambda _force: LANG_ENGLISH,
+    )
+
+
+def test_manual_conversion_does_not_learn_oem_fallback(dicts, learned, tmp_path):
+    dict_loader, learning = _manual_context()
+    qwasda.FORCE_UK.add("привітб")  # старий помилковий запис
+    learned_file = tmp_path / "learned.json"
+    learned_file.write_text('{"force_uk": ["привітб"]}', encoding="utf-8")
+    before = learned_file.read_bytes()
+
+    worker = _manual_worker(dict_loader, learning)
+    try:
+        typed = scans("ghbdsn") + [(0x33, False)]
+        worker._learn_from_phrase([("w", typed)], LANG_ENGLISH, LANG_UKRAINIAN)
+    finally:
+        worker.shutdown()
+
+    # Жодного нового запису й жодного переписування наявного файлу.
+    assert set(qwasda.FORCE_UK) == {"привітб"}
+    assert learned_file.read_bytes() == before
+
+
+def test_manual_conversion_learns_new_unambiguous_word(dicts, learned, tmp_path):
+    dict_loader, learning = _manual_context()
+    worker = _manual_worker(dict_loader, learning)
+    try:
+        typed = scans("ghbdsnrb")  # «привітки» — немає у тестовому словнику
+        worker._learn_from_phrase([("w", typed)], LANG_ENGLISH, LANG_UKRAINIAN)
+    finally:
+        worker.shutdown()
+
+    assert "привітки" in qwasda.FORCE_UK
+    saved = (tmp_path / "learned.json").read_text(encoding="utf-8")
+    assert "привітки" in saved
+
+
+def test_manual_conversion_with_unknown_oem_keeps_source_and_does_not_learn(
+    dicts, learned
+):
+    dict_loader, learning = _manual_context()
+    typed = [(0x1A, False)] + scans("nj")  # «хто» відоме словнику
+
+    # Відоме слово конвертується, але не є неоднозначним fallback-результатом.
+    assert manual_word_text(typed, LANG_ENGLISH, dict_loader) == "хто"
+
+    # А невідоме OEM-слово не вгадується: пунктуація зберігається, а без
+    # словників зберігається весь source-текст.
+    unknown = [(0x1A, False)] + scans("q")
+    assert manual_word_text(unknown, LANG_ENGLISH, dict_loader) == "[й"
+    dict_loader.dicts_loaded = False
+    assert manual_word_text(unknown, LANG_ENGLISH, dict_loader) == "[q"
+
+    worker = _manual_worker(dict_loader, learning)
+    try:
+        worker._learn_from_phrase([("w", unknown)], LANG_ENGLISH, LANG_UKRAINIAN)
+    finally:
+        worker.shutdown()
+
+    assert not qwasda.FORCE_UK
+
+
+@pytest.mark.parametrize("separator", [VK_RETURN, VK_TAB])
+def test_manual_conversion_without_dictionaries_preserves_enter_and_tab_separator(
+    separator,
+):
+    phrase = [("w", scans("ghbdsn") + [(0x33, False)]), stok(separator)]
+
+    segments, _strip_len, target = convert_phrase(phrase, LANG_ENGLISH)
+
+    assert segments[0] == ("text", "привіт,")
+    assert segments[1] == ("sep", separator)
+    assert target == LANG_UKRAINIAN
 
 
 def test_manual_phrase_suffix_includes_oem_punctuated_prefix(dicts):

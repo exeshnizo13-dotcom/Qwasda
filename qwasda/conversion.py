@@ -341,7 +341,13 @@ def autocorrect_target(
     else:
         if eng_l in learning.block_en:
             return None, None
-        if ukr_l in learning.force_uk:
+        # A learned target derived from an ambiguous OEM reading may be
+        # punctuation turned into letters (``ghbdsn,`` → ``привітб``).
+        # On a fully unambiguous sequence the learned intent still wins.
+        if ukr_l in learning.force_uk and (
+            not any(sc in UKRAINIAN_OEM_LETTER_SCANS for sc, _ in scans)
+            or dict_loader.contains_uk(ukr_l)
+        ):
             return ukr, LANG_UKRAINIAN
         if dict_loader.contains_en(eng_l):
             return None, None
@@ -432,17 +438,37 @@ def _split_oem_scans(scans: list[Scan]) -> list[tuple[bool, list[Scan]]]:
     return parts
 
 
+def _render_oem_split(pieces: list[tuple[bool, list[Scan]]]) -> str:
+    """Render OEM positions as their English punctuation and letters normally."""
+    return "".join(
+        scans_to_eng(run) if is_oem else scans_to_ukr(run)
+        for is_oem, run in pieces
+    )
+
+
+def _oem_split_is_trailing(pieces: list[tuple[bool, list[Scan]]]) -> bool:
+    """Return True when every ambiguous OEM position is at the word end."""
+    saw_oem = False
+    for is_oem, _ in pieces:
+        if is_oem:
+            saw_oem = True
+        elif saw_oem:
+            return False
+    return saw_oem
+
+
 def _whole_word_known(
     text: str,
     dict_loader: DictionaryLoader | None,
-    learning: LearningManager | None,
 ) -> bool:
-    """Return True when the whole converted word is confirmed as Ukrainian."""
+    """Return True when the whole converted word is confirmed by dictionary.
+
+    ``force_uk`` is deliberately not consulted: a word learned from an
+    ambiguous OEM reading may itself be the corruption we are avoiding.
+    """
     if not text or not is_word_text(text):
         return False
     word = text.lower()
-    if learning is not None and word in learning.force_uk:
-        return True
     return dict_loader is not None and dict_loader.contains_uk(word)
 
 
@@ -458,8 +484,12 @@ def manual_word_text(
     into Ukrainian letters: ``ghbdsn,`` means ``привіт,``, not ``привітб``.
     Prefer the whole word when dictionaries confirm that reading (``[nj`` →
     ``хто``); otherwise split at those ambiguous positions and keep their
-    English punctuation.  Other directions and the no-dictionary fallback keep
-    the historical full transliteration.
+    English punctuation.
+
+    When dictionaries are unavailable, trailing OEM positions are treated as
+    punctuation.  Leading or internal OEM positions stay ambiguous, so the
+    source word is preserved rather than guessed.  Other directions keep full
+    transliteration.
     """
     from .win32 import LANG_ENGLISH, LANG_RUSSIAN, LANG_UKRAINIAN
 
@@ -473,22 +503,47 @@ def manual_word_text(
     pieces = _split_oem_scans(scans)
     if not any(is_oem for is_oem, _ in pieces):
         return scans_to_ukr(scans)
-    if dict_loader is None or not getattr(dict_loader, "dicts_loaded", False):
-        return scans_to_ukr(scans)
 
     # A word made only of punctuation keys stays punctuation.  Single-letter
     # Ukrainian words such as ``є`` must not reclaim a typed apostrophe.
     if not any(not is_oem for is_oem, _ in pieces):
         return scans_to_eng(scans)
 
-    whole = scans_to_ukr(scans)
-    if _whole_word_known(whole, dict_loader, learning):
-        return whole
+    if dict_loader is not None and getattr(dict_loader, "dicts_loaded", False):
+        whole = scans_to_ukr(scans)
+        if _whole_word_known(whole, dict_loader):
+            return whole
+        return _render_oem_split(pieces)
 
-    parts: list[str] = []
-    for is_oem, run in pieces:
-        parts.append(scans_to_eng(run) if is_oem else scans_to_ukr(run))
-    return "".join(parts)
+    # Without dictionaries only a trailing punctuation suffix is unambiguous
+    # enough to convert.  A leading/internal OEM key could be a Ukrainian
+    # letter, so preserve the whole source word instead of inventing text.
+    if not _oem_split_is_trailing(pieces):
+        return scans_to_eng(scans)
+    return _render_oem_split(pieces)
+
+
+def manual_word_learnable(
+    scans: list[Scan],
+    layout: int,
+    dict_loader: DictionaryLoader | None,
+) -> bool:
+    """Return True when a manual conversion is safe to persist for learning.
+
+    Unambiguous letter positions and dictionary-confirmed whole words may be
+    learned.  An OEM-derived fallback result must not silently enter
+    ``force_uk``: it may be punctuation that only looks like Ukrainian letters.
+    """
+    from .win32 import LANG_ENGLISH
+
+    if layout != LANG_ENGLISH:
+        return True
+    pieces = _split_oem_scans(scans)
+    if not any(is_oem for is_oem, _ in pieces):
+        return True
+    if not any(not is_oem for is_oem, _ in pieces):
+        return False
+    return _whole_word_known(scans_to_ukr(scans), dict_loader)
 
 
 def _manual_word_converts_to_target(

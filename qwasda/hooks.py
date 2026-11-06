@@ -1041,7 +1041,7 @@ class CorrectionWorker:
     def _learn_from_phrase(
         self, phrase: list[PhraseToken], from_layout: int, to_layout: int
     ) -> None:
-        from .conversion import manual_word_text, scans_to_eng
+        from .conversion import manual_word_learnable, manual_word_text, scans_to_eng
 
         changed = False
         for tok in phrase:
@@ -1051,6 +1051,11 @@ class CorrectionWorker:
             if from_layout == LANG_UKRAINIAN:
                 tgt = scans_to_eng(scans).lower()
             else:
+                # Never persist an ambiguous OEM fallback.  Such a result may
+                # be punctuation that merely looks like Ukrainian letters, and
+                # once learned it would override later, correct conversions.
+                if not manual_word_learnable(scans, from_layout, self.dict_loader):
+                    continue
                 tgt = manual_word_text(
                     scans, from_layout, self.dict_loader, self.learning
                 ).lower()
