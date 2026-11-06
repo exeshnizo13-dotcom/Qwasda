@@ -411,14 +411,137 @@ def autocorrect_replacement(
     return "".join(parts), LANG_UKRAINIAN
 
 
+def _split_oem_scans(scans: list[Scan]) -> list[tuple[bool, list[Scan]]]:
+    """Split scans at ambiguous Ukrainian-only OEM letter positions.
+
+    Each returned item is ``(is_oem, run)``.  ``is_oem`` is True for a single
+    position that is a letter in Ukrainian but punctuation in English.
+    """
+    parts: list[tuple[bool, list[Scan]]] = []
+    run: list[Scan] = []
+    for scan in scans:
+        if scan[0] in UKRAINIAN_OEM_LETTER_SCANS:
+            if run:
+                parts.append((False, run))
+                run = []
+            parts.append((True, [scan]))
+        else:
+            run.append(scan)
+    if run:
+        parts.append((False, run))
+    return parts
+
+
+def _whole_word_known(
+    text: str,
+    dict_loader: DictionaryLoader | None,
+    learning: LearningManager | None,
+) -> bool:
+    """Return True when the whole converted word is confirmed as Ukrainian."""
+    if not text or not is_word_text(text):
+        return False
+    word = text.lower()
+    if learning is not None and word in learning.force_uk:
+        return True
+    return dict_loader is not None and dict_loader.contains_uk(word)
+
+
+def manual_word_text(
+    scans: list[Scan],
+    layout: int,
+    dict_loader: DictionaryLoader | None = None,
+    learning: LearningManager | None = None,
+) -> str:
+    """Convert one scanned word for manual layout switching.
+
+    English→Ukrainian manual conversion must not blindly turn punctuation keys
+    into Ukrainian letters: ``ghbdsn,`` means ``привіт,``, not ``привітб``.
+    Prefer the whole word when dictionaries confirm that reading (``[nj`` →
+    ``хто``); otherwise split at those ambiguous positions and keep their
+    English punctuation.  Other directions and the no-dictionary fallback keep
+    the historical full transliteration.
+    """
+    from .win32 import LANG_ENGLISH, LANG_RUSSIAN, LANG_UKRAINIAN
+
+    if layout == LANG_UKRAINIAN:
+        return scans_to_eng(scans)
+    if layout == LANG_RUSSIAN:
+        return scans_to_ukr(scans)
+    if layout != LANG_ENGLISH:
+        return scans_to_ukr(scans)
+
+    pieces = _split_oem_scans(scans)
+    if not any(is_oem for is_oem, _ in pieces):
+        return scans_to_ukr(scans)
+    if dict_loader is None or not getattr(dict_loader, "dicts_loaded", False):
+        return scans_to_ukr(scans)
+
+    # A word made only of punctuation keys stays punctuation.  Single-letter
+    # Ukrainian words such as ``є`` must not reclaim a typed apostrophe.
+    if not any(not is_oem for is_oem, _ in pieces):
+        return scans_to_eng(scans)
+
+    whole = scans_to_ukr(scans)
+    if _whole_word_known(whole, dict_loader, learning):
+        return whole
+
+    parts: list[str] = []
+    for is_oem, run in pieces:
+        parts.append(scans_to_eng(run) if is_oem else scans_to_ukr(run))
+    return "".join(parts)
+
+
+def _manual_word_converts_to_target(
+    scans: list[Scan],
+    layout: int,
+    dict_loader: DictionaryLoader,
+    learning: LearningManager,
+    min_autocorrect_len: int,
+    min_en_to_uk: int,
+    ru_to_uk_enabled: bool,
+) -> bool:
+    """Return True when an earlier phrase word is confidently the other layout."""
+    from .win32 import LANG_ENGLISH, LANG_UKRAINIAN
+
+    target = LANG_ENGLISH if layout == LANG_UKRAINIAN else LANG_UKRAINIAN
+    converted, converted_target = autocorrect_target(
+        scans, layout, dict_loader, learning, min_autocorrect_len, min_en_to_uk, ru_to_uk_enabled
+    )
+    if converted is not None and converted_target == target:
+        return True
+
+    if layout != LANG_ENGLISH:
+        return False
+
+    pieces = _split_oem_scans(scans)
+    if not any(is_oem for is_oem, _ in pieces):
+        return False
+    saw_letters = False
+    for is_oem, run in pieces:
+        if is_oem:
+            continue
+        saw_letters = True
+        converted, converted_target = autocorrect_target(
+            run, layout, dict_loader, learning, min_autocorrect_len, min_en_to_uk, ru_to_uk_enabled
+        )
+        if converted is None or converted_target != LANG_UKRAINIAN:
+            return False
+    return saw_letters
+
+
 def convert_phrase(
     phrase: list[PhraseToken],
     layout: int,
+    dict_loader: DictionaryLoader | None = None,
+    learning: LearningManager | None = None,
 ) -> tuple[list[PhraseSegment], int, int] | tuple[None, int, None]:
     """
     Convert entire phrase for manual switch.
     Returns (segments, strip_len, target_layout) or (None, 0, None).
     segments: list of ("text", str) or ("sep", (vk, shifted))
+
+    When a dictionary context is supplied, English→Ukrainian conversion keeps
+    punctuation typed at Ukrainian-only OEM letter positions.
     """
     from .win32 import LANG_ENGLISH, LANG_RUSSIAN, LANG_UKRAINIAN
 
@@ -436,7 +559,7 @@ def convert_phrase(
             scans = tok[1]
             if not scans:
                 continue
-            text = scans_to_eng(scans) if to_eng else scans_to_ukr(scans)
+            text = manual_word_text(scans, layout, dict_loader, learning)
             segments.append(("text", text))
             strip_len += len(scans)
             has_word = True
@@ -488,7 +611,6 @@ def manual_phrase_suffix(
             return []
 
     start = word_indexes[-1]
-    target = LANG_ENGLISH if layout == LANG_UKRAINIAN else LANG_UKRAINIAN
     for pos in range(len(word_indexes) - 1, 0, -1):
         current = word_indexes[pos]
         previous = word_indexes[pos - 1]
@@ -498,16 +620,18 @@ def manual_phrase_suffix(
         separator_vk = separator[0] if isinstance(separator, tuple) else separator
         if separator_vk != 0x20:
             break
-        converted, converted_target = autocorrect_target(
-            phrase[previous][1],
+        previous_scans = phrase[previous][1]
+        if not isinstance(previous_scans, list):
+            break
+        if not _manual_word_converts_to_target(
+            previous_scans,
             layout,
             dict_loader,
             learning,
             min_autocorrect_len,
             min_en_to_uk,
             ru_to_uk_enabled,
-        )
-        if converted is None or converted_target != target:
+        ):
             break
         start = previous
 

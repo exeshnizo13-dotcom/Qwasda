@@ -841,7 +841,9 @@ class CorrectionWorker:
             )
 
             if phrase:
-                result = convert_phrase(phrase, layout)
+                result = convert_phrase(
+                    phrase, layout, self.dict_loader, self.learning
+                )
                 if result[0] is not None:
                     segments, strip_len, target = result
                     original_segments = self._render_phrase(phrase, layout)
@@ -1039,7 +1041,7 @@ class CorrectionWorker:
     def _learn_from_phrase(
         self, phrase: list[PhraseToken], from_layout: int, to_layout: int
     ) -> None:
-        from .conversion import scans_to_eng, scans_to_ukr
+        from .conversion import manual_word_text, scans_to_eng
 
         changed = False
         for tok in phrase:
@@ -1049,7 +1051,9 @@ class CorrectionWorker:
             if from_layout == LANG_UKRAINIAN:
                 tgt = scans_to_eng(scans).lower()
             else:
-                tgt = scans_to_ukr(scans).lower()
+                tgt = manual_word_text(
+                    scans, from_layout, self.dict_loader, self.learning
+                ).lower()
             from .conversion import is_word_text
 
             if not is_word_text(tgt):

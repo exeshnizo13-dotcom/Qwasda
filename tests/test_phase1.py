@@ -2125,6 +2125,115 @@ def test_manual_conversion_preserves_ascii_punctuation(editor, vk, scan, char):
 @pytest.mark.parametrize(
     "vk,scan,shifted,char",
     [
+        (0xC0, 0x29, False, "`"),
+        (0xC0, 0x29, True, "~"),
+        (0xDB, 0x1A, False, "["),
+        (0xDB, 0x1A, True, "{"),
+        (0xDD, 0x1B, False, "]"),
+        (0xDD, 0x1B, True, "}"),
+        (0xBA, 0x27, False, ";"),
+        (0xBA, 0x27, True, ":"),
+        (0xDE, 0x28, False, "'"),
+        (0xDE, 0x28, True, '"'),
+        (0xDC, 0x2B, False, "\\"),
+        (0xDC, 0x2B, True, "|"),
+        (0xBC, 0x33, False, ","),
+        (0xBC, 0x33, True, "<"),
+        (0xBE, 0x34, False, "."),
+        (0xBE, 0x34, True, ">"),
+    ],
+)
+def test_manual_conversion_preserves_all_oem_punctuation(
+    editor, vk, scan, shifted, char
+):
+    """F3: every Ukrainian OEM letter position keeps typed English punctuation."""
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(vk, scan=scan, shifted=shifted)
+    ed.double_ctrl()
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442" + char
+    assert ed.caret == len(ed.text)
+    assert len(ed.replacements) == 1
+
+
+def test_manual_conversion_preserves_punctuation_inside_word(editor):
+    """F3: punctuation between two letter runs is kept in one replacement."""
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(0xBC, scan=0x33)
+    ed.type("rfr")
+    ed.double_ctrl()
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442,\u043a\u0430\u043a"
+    assert ed.caret == len(ed.text)
+    assert len(ed.replacements) == 1
+
+
+def test_manual_conversion_undo_restores_oem_punctuation(editor):
+    """F3: undo restores the exact source text, including punctuation."""
+    ed = editor()
+    ed.type("ghbdsn")
+    ed.key(0xBC, scan=0x33)
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442,"
+
+    ed.double_ctrl()
+    ed.drain()
+
+    assert ed.text == "ghbdsn,"
+    assert ed.caret == len(ed.text)
+
+
+def test_manual_conversion_after_autocorrect_preserves_punctuation(editor):
+    """F3: a later manual conversion still keeps OEM punctuation."""
+    from qwasda.win32 import LANG_ENGLISH
+
+    ed = editor()
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 "
+
+    ed.layout = LANG_ENGLISH
+    ed.type("ghbdsn")
+    ed.key(0xBC, scan=0x33)
+    ed.double_ctrl()
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 \u043f\u0440\u0438\u0432\u0456\u0442,"
+
+
+def test_correct_layout_word_with_punctuation_is_not_auto_corrected(editor):
+    """F3: normal English typing with punctuation stays untouched."""
+    ed = editor()
+    ed.type("hello")
+    ed.key(0xBC, scan=0x33)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "hello, "
+
+
+def test_manual_conversion_uk_to_en_keeps_oem_positions(editor):
+    """F3: UK→EN manual conversion still reads OEM positions as English keys."""
+    from qwasda.win32 import LANG_UKRAINIAN
+
+    ed = editor()
+    ed.layout = LANG_UKRAINIAN
+    ed.type("ghbdsn")
+    ed.key(0xBC, scan=0x33)
+    ed.double_ctrl()
+    ed.drain()
+
+    assert ed.text == "ghbdsn,"
+
+
+@pytest.mark.parametrize(
+    "vk,scan,shifted,char",
+    [
         (0xBF, 0x35, False, "."),
         (0xBF, 0x35, True, ","),
         (0x37, 0x08, True, "?"),

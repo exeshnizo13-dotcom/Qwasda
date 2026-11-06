@@ -274,6 +274,24 @@ def _autocorrect_replacement(scans, layout):
     )
 
 
+def _manual_context():
+    """Dictionary/learning context for manual phrase conversion."""
+    from qwasda.dicts import DictionaryLoader
+    from qwasda.learning import LearningManager
+
+    dict_loader = DictionaryLoader(".")
+    dict_loader.dict_en = qwasda.DICT_EN
+    dict_loader.dict_uk = qwasda.DICT_UK
+    dict_loader.dicts_loaded = qwasda.dicts_loaded
+    learning = LearningManager(qwasda._get_config_manager())
+    return dict_loader, learning
+
+
+def _manual_convert(phrase, layout):
+    dict_loader, learning = _manual_context()
+    return convert_phrase(phrase, layout, dict_loader, learning)
+
+
 def test_autocorrect_uk_to_en(dicts):
     # На екрані «руддщ» (UK), але це «hello» в англ. читанні.
     conv, target = _autocorrect_target(scans("hello"), LANG_UKRAINIAN)
@@ -672,6 +690,121 @@ def test_manual_phrase_suffix_includes_confident_wrong_words(dicts):
 
 def test_convert_phrase_russian_to_ukrainian():
     assert convert_phrase([wtok("ghbdsn")], LANG_RUSSIAN) == ([ ("text", "привіт") ], 6, LANG_UKRAINIAN)
+
+
+@pytest.mark.parametrize(
+    ("scan", "shifted", "char"),
+    [
+        (0x29, False, "`"),
+        (0x29, True, "~"),
+        (0x1A, False, "["),
+        (0x1A, True, "{"),
+        (0x1B, False, "]"),
+        (0x1B, True, "}"),
+        (0x27, False, ";"),
+        (0x27, True, ":"),
+        (0x28, False, "'"),
+        (0x28, True, '"'),
+        (0x2B, False, "\\"),
+        (0x2B, True, "|"),
+        (0x33, False, ","),
+        (0x33, True, "<"),
+        (0x34, False, "."),
+        (0x34, True, ">"),
+    ],
+)
+def test_convert_phrase_en_to_uk_preserves_all_oem_punctuation(
+    dicts, scan, shifted, char
+):
+    typed = scans("ghbdsn") + [(scan, shifted)]
+
+    assert _manual_convert([("w", typed)], LANG_ENGLISH) == (
+        [("text", "привіт" + char)],
+        7,
+        LANG_UKRAINIAN,
+    )
+
+
+@pytest.mark.parametrize(
+    ("typed", "expected"),
+    [
+        ([(0x1A, False)] + scans("nj"), "хто"),
+        ([(0x1B, False), (0x27, False)] + scans("f"), "їжа"),
+        (scans("d") + [(0x27, False)] + scans("t"), "вже"),
+        ([(0x33, False)] + scans("ed"), "був"),
+        ([(0x34, False)] + scans("yfr"), "юнак"),
+        ([(0x2B, False)] + scans("fyjr"), "ґанок"),
+        (scans("g") + [(0x29, False)] + scans("znm"), "п'ять"),
+    ],
+)
+def test_convert_phrase_en_to_uk_keeps_known_oem_letters(dicts, typed, expected):
+    assert _manual_convert([("w", typed)], LANG_ENGLISH) == (
+        [("text", expected)],
+        len(typed),
+        LANG_UKRAINIAN,
+    )
+
+
+def test_convert_phrase_en_to_uk_preserves_punctuation_inside_word(dicts):
+    typed = scans("ghbdsn") + [(0x33, False)] + scans("rfr")
+
+    assert _manual_convert([("w", typed)], LANG_ENGLISH) == (
+        [("text", "привіт,как")],
+        len(typed),
+        LANG_UKRAINIAN,
+    )
+
+
+def test_convert_phrase_en_to_uk_preserves_punctuation_between_words(dicts):
+    phrase = [("w", scans("ghbdsn") + [(0x33, False)]), stok(), wtok("rfr")]
+
+    assert _manual_convert(phrase, LANG_ENGLISH) == (
+        [("text", "привіт,"), ("sep", VK_SPACE), ("text", "как")],
+        7 + 1 + 3,
+        LANG_UKRAINIAN,
+    )
+
+
+def test_convert_phrase_uk_to_en_keeps_oem_letter_positions(dicts):
+    typed = [(0x1A, False)] + scans("nj")
+
+    assert _manual_convert([("w", typed)], LANG_UKRAINIAN) == (
+        [("text", "[nj")],
+        len(typed),
+        LANG_ENGLISH,
+    )
+
+
+def test_convert_phrase_en_to_uk_falls_back_without_dictionaries():
+    typed = scans("ghbdsn") + [(0x33, False)]
+
+    assert convert_phrase([("w", typed)], LANG_ENGLISH) == (
+        [("text", "привітб")],
+        7,
+        LANG_UKRAINIAN,
+    )
+
+
+def test_manual_phrase_suffix_includes_oem_punctuated_prefix(dicts):
+    dict_loader, learning = _manual_context()
+    phrase = [("w", scans("ghbdsn") + [(0x33, False)]), stok(), wtok("rfr")]
+
+    suffix = manual_phrase_suffix(phrase, LANG_ENGLISH, dict_loader, learning, 2, 2)
+
+    assert [
+        scans_to_eng(tok[1]) if tok[0] == "w" else tok[1] for tok in suffix
+    ] == ["ghbdsn,", VK_SPACE, "rfr"]
+
+
+def test_manual_phrase_suffix_does_not_join_correct_layout_prefix_with_punctuation(dicts):
+    dict_loader, learning = _manual_context()
+    phrase = [("w", scans("hello") + [(0x33, False)]), stok(), wtok("rfr")]
+
+    suffix = manual_phrase_suffix(phrase, LANG_ENGLISH, dict_loader, learning, 2, 2)
+
+    assert [
+        scans_to_eng(tok[1]) if tok[0] == "w" else tok[1] for tok in suffix
+    ] == ["rfr"]
 
 
 # ───────────────────── Пунктуація-термінатор автокорекції ──────────────────
