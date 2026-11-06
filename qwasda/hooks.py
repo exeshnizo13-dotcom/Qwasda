@@ -553,12 +553,14 @@ class CorrectionWorker:
                     # range here used to leave text such as ``ntgth ws`` on
                     # screen and only switch the layout for the next word.
                     pending_target = self._pending_corrections[-1][2]
-                    passthrough, _ = self._pending_passthrough(task, pending_target)
+                    passthrough, passthrough_target = self._pending_passthrough(
+                        task, pending_target
+                    )
                     self._pending_corrections.append(
                         (
                             len(task.scans),
                             passthrough,
-                            pending_target,
+                            passthrough_target,
                             task.sep_vk,
                             task.sep_shifted,
                             self._scans_to_layout(task.scans, task.layout),
@@ -785,11 +787,25 @@ class CorrectionWorker:
 
     def _pending_passthrough(self, task: CorrectionTask, target: int) -> tuple[str, int]:
         """A pending batch must not silently convert valid mixed-language text."""
+        from .conversion import UKRAINIAN_OEM_LETTER_SCANS
+
         source = self._scans_to_layout(task.scans, task.layout)
-        valid_source = (
-            task.layout == LANG_ENGLISH
-            and (len(task.scans) == 1 or self.dict_loader.contains_en(source.lower()) is True)
-        ) or (task.layout == LANG_UKRAINIAN and self.dict_loader.contains_uk(source.lower()) is True)
+        if task.layout == LANG_ENGLISH:
+            # Trailing OEM positions are punctuation in English (``hello.``),
+            # so the dictionary lookup must use the word before them.  A known
+            # core keeps the whole source, including the typed punctuation.
+            core_scans = list(task.scans)
+            while core_scans and core_scans[-1][0] in UKRAINIAN_OEM_LETTER_SCANS:
+                core_scans.pop()
+            core = self._scans_to_layout(core_scans, task.layout) if core_scans else ""
+            valid_source = len(task.scans) == 1 or any(
+                word and self.dict_loader.contains_en(word.lower()) is True
+                for word in (source, core)
+            )
+        elif task.layout == LANG_UKRAINIAN:
+            valid_source = self.dict_loader.contains_uk(source.lower()) is True
+        else:
+            valid_source = False
         valid_source = bool(source) and valid_source
         if valid_source:
             return source, task.layout

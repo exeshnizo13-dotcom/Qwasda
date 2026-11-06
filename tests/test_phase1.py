@@ -2313,6 +2313,97 @@ def test_pending_batch_preserves_english_word_with_punctuation(editor):
     assert "\u0440\u0443\u0434\u0434\u0449\u044e" not in ed.text
 
 
+@pytest.mark.parametrize(
+    ("vk", "scan", "shifted", "char"),
+    [
+        (0xBE, 0x34, False, "."),
+        (0xBC, 0x33, False, ","),
+        (0xBA, 0x27, False, ";"),
+        (0xBA, 0x27, True, ":"),
+        (0xDB, 0x1A, False, "["),
+        (0xDD, 0x1B, False, "]"),
+        (0xDE, 0x28, False, "'"),
+        (0xDC, 0x2B, False, "\\"),
+        (0xC0, 0x29, False, "`"),
+    ],
+)
+def test_pending_batch_preserves_english_word_with_oem_punctuation(
+    editor, vk, scan, shifted, char
+):
+    ed = editor()
+    ed.type("ghbdsn ")
+    ed.type("hello")
+    ed.key(vk, scan=scan, shifted=shifted)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "привіт hello" + char + " "
+    assert ed.layout == 0x0409
+
+
+def test_pending_batch_preserves_several_english_words_with_punctuation(editor):
+    ed = editor()
+    ed.type("ghbdsn ")
+    ed.type("hello")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.type("size")
+    ed.key(0xBC, scan=0x33)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "привіт hello. size, "
+    assert ed.layout == 0x0409
+
+
+def test_pending_batch_preserves_english_word_with_internal_oem_apostrophe(editor):
+    ed = editor()
+    ed.worker.dict_loader.contains_en = lambda word: word in {"hello", "don't"}
+    ed.type("ghbdsn ")
+    ed.type("don")
+    ed.key(0xDE, scan=0x28)
+    ed.type("t")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "привіт don't. "
+    assert ed.layout == 0x0409
+
+
+def test_pending_batch_still_converts_known_ukrainian_oem_word(editor):
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"привіт", "хто"}
+    ed.key(0xDB, scan=0x1A)
+    ed.type("nj ")
+    ed.drain()
+
+    assert ed.text == "хто "
+    assert ed.layout == 0x0422
+
+
+def test_pending_batch_keeps_unknown_ambiguous_oem_word_as_typed(editor):
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"привіт"}
+    ed.key(0xDB, scan=0x1A)
+    ed.type("fx ")
+    ed.drain()
+
+    assert ed.text == "[fx "
+    assert ed.layout == 0x0409
+
+
+def test_english_word_with_punctuation_without_pending_is_untouched(editor):
+    ed = editor()
+    ed.type("hello")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "hello. "
+    assert ed.replacements == []
+
+
 def test_delayed_separator_skips_autocorrection_without_corruption(editor):
     """M2-T2: a slow editor must keep text and separator, then allow a retry."""
     ed = editor()
