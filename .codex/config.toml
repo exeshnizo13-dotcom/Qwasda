@@ -1,0 +1,11 @@
+model = "opencode-go/glm-5.3-flash"
+model_reasoning_effort = "high"
+
+[agents]
+enabled = true
+max_concurrent_threads_per_session = 2
+
+[features.multi_agent_v2]
+enabled = true
+max_concurrent_threads_per_session = 2
+expose_spawn_agent_model_overrides = true
