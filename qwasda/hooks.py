@@ -786,18 +786,27 @@ class CorrectionWorker:
         return scans_to_eng(scans)
 
     def _pending_passthrough(self, task: CorrectionTask, target: int) -> tuple[str, int]:
-        """A pending batch must not silently convert valid mixed-language text."""
+        """A pending batch must not silently convert mixed or unknown text."""
         from .conversion import UKRAINIAN_OEM_LETTER_SCANS
 
         source = self._scans_to_layout(task.scans, task.layout)
+        if not source:
+            return source, target
+
+        # Trailing OEM positions are punctuation in English (``hello.``) and
+        # letters in Ukrainian/Russian (``ю``).  Split them when either layout
+        # in play reads them as punctuation.
+        split_tail = LANG_ENGLISH in (task.layout, target)
+        core_scans = list(task.scans)
+        if split_tail:
+            while core_scans and core_scans[-1][0] in UKRAINIAN_OEM_LETTER_SCANS:
+                core_scans.pop()
+        core = self._scans_to_layout(core_scans, task.layout) if core_scans else ""
+
         if task.layout == LANG_ENGLISH:
             # Trailing OEM positions are punctuation in English (``hello.``),
             # so the dictionary lookup must use the word before them.  A known
             # core keeps the whole source, including the typed punctuation.
-            core_scans = list(task.scans)
-            while core_scans and core_scans[-1][0] in UKRAINIAN_OEM_LETTER_SCANS:
-                core_scans.pop()
-            core = self._scans_to_layout(core_scans, task.layout) if core_scans else ""
             valid_source = len(task.scans) == 1 or any(
                 word and self.dict_loader.contains_en(word.lower()) is True
                 for word in (source, core)
@@ -809,7 +818,21 @@ class CorrectionWorker:
         valid_source = bool(source) and valid_source
         if valid_source:
             return source, task.layout
-        return self._scans_to_layout(task.scans, target), target
+
+        # M6.2: switch layouts only when the target reading is a known word.
+        # Otherwise nothing proves that the user wanted a conversion, and the
+        # visible text must survive unchanged.
+        target_core = self._scans_to_layout(core_scans, target) if core_scans else ""
+        known_target = False
+        if target_core and target == LANG_UKRAINIAN:
+            known_target = self.dict_loader.contains_uk(target_core.lower()) is True
+        elif target_core and target == LANG_ENGLISH:
+            known_target = self.dict_loader.contains_en(target_core.lower()) is True
+        if known_target:
+            tail_layout = LANG_ENGLISH if split_tail else task.layout
+            tail = self._scans_to_layout(task.scans[len(core_scans) :], tail_layout)
+            return target_core + tail, target
+        return source, task.layout
 
     # -------------------------------------------------------------------------
     # Manual conversion

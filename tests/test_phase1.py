@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import threading
 import time
@@ -1421,6 +1422,11 @@ def test_pending_correction_keeps_short_middle_word_and_target_layout(monkeypatc
         config=MagicMock(min_autocorrect_len=2, min_en_to_uk=3),
         get_layout_func=MagicMock(return_value=LANG_ENGLISH),
     )
+    # The shipped dictionaries contain both target readings; the pending
+    # batch may only convert the middle word because of that evidence.
+    target_words = {"\u0446\u0456", "\u0442\u0443\u0447\u0435"}
+    worker.dict_loader.contains_en.side_effect = lambda word: False
+    worker.dict_loader.contains_uk.side_effect = lambda word: word in target_words
     replacements = iter(
         [
             ("\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN),
@@ -2404,6 +2410,105 @@ def test_english_word_with_punctuation_without_pending_is_untouched(editor):
     assert ed.replacements == []
 
 
+# =============================================================================
+# M6.2 regression coverage: unknown English words in a pending batch
+# =============================================================================
+
+
+@pytest.mark.parametrize("token", ["Zzz", "Zzz.", "hello.world", "don't."])
+def test_pending_batch_preserves_unknown_english_token(editor, token):
+    """M6.2: a token without a confident dictionary reading must survive."""
+    ed = editor()
+    ed.type("ghbdsn ")
+    for ch in token:
+        if ch == ".":
+            ed.key(0xBE, scan=0x34)
+        elif ch == "'":
+            ed.key(0xDE, scan=0x28)
+        else:
+            ed.type(ch)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 " + token + " "
+    assert ed.layout == 0x0409
+    assert ed.worker._pending_corrections == []
+
+
+def test_pending_batch_converts_known_ukrainian_oem_word_after_pending(editor):
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"\u043f\u0440\u0438\u0432\u0456\u0442", "\u0445\u0442\u043e"}
+    ed.type("ghbdsn ")
+    ed.key(0xDB, scan=0x1A)
+    ed.type("nj ")
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 \u0445\u0442\u043e "
+    assert ed.layout == 0x0422
+
+
+def test_pending_batch_converts_known_ukrainian_word_with_oem_punctuation(editor):
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"\u043f\u0440\u0438\u0432\u0456\u0442", "\u0447\u0430\u0441"}
+    ed.type("ghbdsn xfc")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 \u0447\u0430\u0441. "
+    assert ed.layout == 0x0422
+
+
+@pytest.mark.parametrize(
+    ("vk", "char"),
+    [(0x0D, "\n"), (0x09, "\t")],
+)
+def test_enter_or_tab_after_unknown_token_keeps_physical_key(editor, vk, char):
+    """M4.2 contract: Enter/Tab act immediately and skip autocorrection."""
+    ed = editor()
+    ed.type("ghbdsn ")
+    ed.type("Zzz")
+    ed.key(0xBE, scan=0x34)
+    ed.key(vk)
+    ed.drain()
+
+    assert ed.text == "ghbdsn Zzz." + char
+    assert ed.text.count(char) == 1
+    assert _physical_key_count(ed, vk) == 1
+    assert ed.worker._pending_corrections == []
+
+
+def test_normal_flush_keeps_later_unknown_english_token(editor):
+    ed = editor()
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 "
+    assert ed.layout == 0x0422
+
+    ed.set_layout(0x0409)
+    ed.type("Zzz")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 Zzz. "
+    assert ed.layout == 0x0409
+
+
+def test_pending_batch_unknown_token_is_not_replaced_twice(editor):
+    ed = editor()
+    ed.type("ghbdsn ")
+    ed.type("Zzz")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.drain()
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 Zzz. "
+
+    ed.type("next ")
+    ed.drain()
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 Zzz. next "
+
+
 def test_delayed_separator_skips_autocorrection_without_corruption(editor):
     """M2-T2: a slow editor must keep text and separator, then allow a retry."""
     ed = editor()
@@ -2760,3 +2865,55 @@ def test_space_boundary_still_allows_async_autocorrection(editor):
 
     assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 "
     assert ed.worker._pending_corrections == []
+
+
+@pytest.fixture(scope="module")
+def real_dictionary(tmp_path_factory):
+    """Load the shipped dictionaries once, outside the user's app cache."""
+    from qwasda import dicts as dicts_module
+    from qwasda.dicts import DictionaryLoader
+
+    root = tmp_path_factory.mktemp("qwasda-real-dict")
+    previous_local_app_data = os.environ.get("LOCALAPPDATA")
+    saved_globals = (
+        dicts_module.DICT_EN,
+        dicts_module.DICT_UK,
+        dicts_module.dicts_loaded,
+    )
+    loader = DictionaryLoader(str(root))
+    os.environ["LOCALAPPDATA"] = str(root)
+    try:
+        loader.load()
+    finally:
+        dicts_module.DICT_EN, dicts_module.DICT_UK, dicts_module.dicts_loaded = saved_globals
+        if previous_local_app_data is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = previous_local_app_data
+    assert loader.dicts_loaded
+    try:
+        yield loader
+    finally:
+        loader.close()
+
+
+def test_real_dictionary_has_no_apostrophe_contraction(real_dictionary):
+    assert real_dictionary.contains_en("hello")
+    assert real_dictionary.contains_en("world")
+    assert real_dictionary.contains_en("don't") is False
+    assert real_dictionary.contains_en("zzz") is False
+
+
+def test_pending_batch_preserves_real_dictionary_unknown_apostrophe(editor, real_dictionary):
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("ghbdsn ")
+    ed.type("don")
+    ed.key(0xDE, scan=0x28)
+    ed.type("t")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 don't. "
+    assert ed.layout == 0x0409
