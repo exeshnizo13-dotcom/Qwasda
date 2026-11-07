@@ -2449,7 +2449,8 @@ def test_pending_batch_converts_known_ukrainian_oem_word_after_pending(editor):
 
 def test_pending_batch_converts_known_ukrainian_word_with_oem_punctuation(editor):
     ed = editor()
-    ed.worker.dict_loader.contains_uk = lambda word: word in {"\u043f\u0440\u0438\u0432\u0456\u0442", "\u0447\u0430\u0441"}
+    ukrainian_words = {"\u043f\u0440\u0438\u0432\u0456\u0442", "\u0447\u0430\u0441"}
+    ed.worker.dict_loader.contains_uk = lambda word: word in ukrainian_words
     ed.type("ghbdsn xfc")
     ed.key(0xBE, scan=0x34)
     ed.key(0x20)
@@ -2917,3 +2918,172 @@ def test_pending_batch_preserves_real_dictionary_unknown_apostrophe(editor, real
 
     assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 don't. "
     assert ed.layout == 0x0409
+
+
+@pytest.mark.parametrize(
+    ("vk", "scan", "letter"),
+    [
+        (ord("Z"), 0x2C, "\u044f"),
+        (ord("F"), 0x21, "\u0430"),
+        (ord("J"), 0x24, "\u043e"),
+        (ord("E"), 0x12, "\u0443"),
+        (ord("S"), 0x1F, "\u0456"),
+        (ord("Q"), 0x10, "\u0439"),
+        (ord("P"), 0x19, "\u0437"),
+        (0xDE, 0x28, "\u0454"),
+        (0xBC, 0x33, "\u0431"),
+        (0xBA, 0x27, "\u0436"),
+        (ord("D"), 0x20, "\u0432"),
+    ],
+)
+def test_pending_batch_preserves_real_dictionary_ukrainian_single_letters(
+    editor, real_dictionary, vk, scan, letter
+):
+    """F2: single-letter entries are absent from the shipped uk dictionary."""
+    from qwasda.win32 import LANG_UKRAINIAN
+
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.layout = LANG_UKRAINIAN
+    ed.type("hello ")
+    ed.key(vk, scan=scan)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "hello " + letter + " "
+    assert ed.layout == LANG_UKRAINIAN
+
+
+def test_real_dictionary_single_latin_letter_still_converts_to_ukrainian(editor, real_dictionary):
+    """The deliberate EN->UK single-letter correction contract stays intact."""
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("z ")
+    ed.drain()
+
+    assert ed.text == "\u044f "
+    assert ed.layout == 0x0422
+
+
+def test_real_dictionary_corrects_xfc_period(editor, real_dictionary):
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("xfc")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u0447\u0430\u0441. "
+    assert ed.layout == 0x0422
+
+
+def test_real_dictionary_pending_batch_corrects_xfc_period(editor, real_dictionary):
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("ghbdsn ")
+    ed.type("xfc")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 \u0447\u0430\u0441. "
+    assert ed.layout == 0x0422
+
+
+def test_real_dictionary_pending_batch_corrects_ghbdsn_period(editor, real_dictionary):
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("ghbdsn ")
+    ed.type("ghbdsn")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 \u043f\u0440\u0438\u0432\u0456\u0442. "
+    assert ed.layout == 0x0422
+
+
+@pytest.mark.parametrize("token", ["Zzz.", "hello.world"])
+def test_real_dictionary_pending_batch_preserves_unknown_token(editor, real_dictionary, token):
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("ghbdsn ")
+    for ch in token:
+        if ch == ".":
+            ed.key(0xBE, scan=0x34)
+        else:
+            ed.type(ch)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442 " + token + " "
+    assert ed.layout == 0x0409
+
+
+def test_real_dictionary_converts_leading_oem_letter(editor, real_dictionary):
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.key(0xDB, scan=0x1A)
+    ed.type("nj ")
+    ed.drain()
+
+    assert ed.text == "\u0445\u0442\u043e "
+    assert ed.layout == 0x0422
+
+
+def test_real_dictionary_converts_internal_oem_letter(editor, real_dictionary):
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("d")
+    ed.key(0xBA, scan=0x27)
+    ed.type("t ")
+    ed.drain()
+
+    assert ed.text == "\u0432\u0436\u0435 "
+    assert ed.layout == 0x0422
+
+
+def test_real_dictionary_converts_internal_apostrophe(editor, real_dictionary):
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("g")
+    ed.key(0xC0, scan=0x29)
+    ed.type("znm ")
+    ed.drain()
+
+    assert ed.text == "\u043f'\u044f\u0442\u044c "
+    assert ed.layout == 0x0422
+
+
+def test_pending_passthrough_prefers_punctuation_over_unknown_full_word(real_dictionary):
+    from qwasda.conversion import SCAN_ENG
+    from qwasda.hooks import CorrectionTask, CorrectionWorker
+    from qwasda.win32 import LANG_ENGLISH, LANG_UKRAINIAN
+
+    scan_by_char = {character: scan for scan, character in SCAN_ENG.items()}
+
+    def scans(text):
+        return [
+            (0x34, False) if ch == "." else (0x33, False) if ch == "," else (scan_by_char[ch], False)
+            for ch in text
+        ]
+
+    worker = CorrectionWorker(
+        real_dictionary,
+        MagicMock(block_en=set(), block_uk=set(), block_ru=set(), force_en=set(), force_uk=set()),
+        MagicMock(min_autocorrect_len=2, min_en_to_uk=2),
+        MagicMock(return_value=LANG_ENGLISH),
+    )
+    try:
+        xfc = CorrectionTask(scans("xfc."), LANG_ENGLISH, 0x20, False, seq=1)
+        assert worker._pending_passthrough(xfc, LANG_UKRAINIAN) == (
+            "\u0447\u0430\u0441.",
+            LANG_UKRAINIAN,
+        )
+        liubliu = CorrectionTask(scans("k.,k."), LANG_ENGLISH, 0x20, False, seq=1)
+        assert worker._pending_passthrough(liubliu, LANG_UKRAINIAN) == (
+            "\u043b\u044e\u0431\u043b\u044e",
+            LANG_UKRAINIAN,
+        )
+    finally:
+        worker.shutdown()

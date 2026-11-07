@@ -787,7 +787,7 @@ class CorrectionWorker:
 
     def _pending_passthrough(self, task: CorrectionTask, target: int) -> tuple[str, int]:
         """A pending batch must not silently convert mixed or unknown text."""
-        from .conversion import UKRAINIAN_OEM_LETTER_SCANS
+        from .conversion import UK_SINGLE_WORDS, UKRAINIAN_OEM_LETTER_SCANS
 
         source = self._scans_to_layout(task.scans, task.layout)
         if not source:
@@ -807,12 +807,25 @@ class CorrectionWorker:
             # Trailing OEM positions are punctuation in English (``hello.``),
             # so the dictionary lookup must use the word before them.  A known
             # core keeps the whole source, including the typed punctuation.
-            valid_source = len(task.scans) == 1 or any(
-                word and self.dict_loader.contains_en(word.lower()) is True
-                for word in (source, core)
+            valid_source = (
+                len(task.scans) == 1
+                or source.lower() in self.learning.block_en
+                or any(
+                    word and self.dict_loader.contains_en(word.lower()) is True
+                    for word in (source, core)
+                )
             )
         elif task.layout == LANG_UKRAINIAN:
-            valid_source = self.dict_loader.contains_uk(source.lower()) is True
+            source_l = source.lower()
+            # The shipped uk dictionary has no single-letter entries, while
+            # the English one contains every Latin letter.  Normative
+            # Ukrainian one-letter words are defined separately and must not
+            # be converted just because their Latin twin is in a dictionary.
+            valid_source = (
+                source_l in self.learning.block_uk
+                or self.dict_loader.contains_uk(source_l) is True
+                or (len(task.scans) == 1 and source_l in UK_SINGLE_WORDS)
+            )
         else:
             valid_source = False
         valid_source = bool(source) and valid_source
@@ -832,6 +845,19 @@ class CorrectionWorker:
             tail_layout = LANG_ENGLISH if split_tail else task.layout
             tail = self._scans_to_layout(task.scans[len(core_scans) :], tail_layout)
             return target_core + tail, target
+
+        # A trailing OEM key may also be a real Ukrainian letter (``люблю``).
+        # Keep the letter reading only when the whole word is known and the
+        # stem without that key is not; otherwise the typed punctuation wins.
+        if split_tail:
+            target_full = self._scans_to_layout(task.scans, target)
+            known_full = False
+            if target_full and target == LANG_UKRAINIAN:
+                known_full = self.dict_loader.contains_uk(target_full.lower()) is True
+            elif target_full and target == LANG_ENGLISH:
+                known_full = self.dict_loader.contains_en(target_full.lower()) is True
+            if known_full:
+                return target_full, target
         return source, task.layout
 
     # -------------------------------------------------------------------------
