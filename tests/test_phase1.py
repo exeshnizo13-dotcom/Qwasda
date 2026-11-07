@@ -1328,7 +1328,7 @@ def test_manual_switch_undoes_autocorrect_before_converting_phrase(monkeypatch):
     )
     try:
         worker._autocorrect_undo_available = True
-        worker._last_autocorrect = ([(30, False)], 0x0409, 0x0422, "ф", 0x20, False)
+        worker._last_autocorrect = ([(30, False)], 0x0409, 0x0422, "ф", 0x20, False, " ")
         undo = MagicMock()
         monkeypatch.setattr(worker, "_undo_autocorrect", undo)
         monkeypatch.setattr(worker, "_replace_phrase", MagicMock())
@@ -1451,8 +1451,8 @@ def test_pending_correction_keeps_short_middle_word_and_target_layout(monkeypatc
         worker._do_auto(CorrectionTask(scans("ws"), LANG_ENGLISH, 0xBC, False, seq=2))
 
         assert worker._pending_corrections == [
-            (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, "ntgth"),
-            (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, "ws"),
+            (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, "ntgth", ""),
+            (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, "ws", ""),
         ]
 
         worker._do_auto(
@@ -1461,8 +1461,8 @@ def test_pending_correction_keeps_short_middle_word_and_target_layout(monkeypatc
 
         batch.assert_called_once_with(
             [
-                (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, "ntgth"),
-                (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, "ws"),
+                (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, "ntgth", ""),
+                (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, "ws", ""),
             ],
             4,
             "\u0442\u0443\u0447\u0435",
@@ -1526,7 +1526,7 @@ def test_empty_space_flushes_pending_word_terminated_by_punctuation(monkeypatch)
             CorrectionTask(word_scans, LANG_ENGLISH, 0xBF, True, seq=1)
         )
         assert worker._pending_corrections == [
-            (9, "Здається", LANG_UKRAINIAN, 0xBF, True, "")
+            (9, "Здається", LANG_UKRAINIAN, 0xBF, True, "", "")
         ]
 
         worker._do_auto(
@@ -1534,7 +1534,7 @@ def test_empty_space_flushes_pending_word_terminated_by_punctuation(monkeypatch)
         )
 
         batch.assert_called_once_with(
-            [(9, "Здається", LANG_UKRAINIAN, 0xBF, True, "")],
+            [(9, "Здається", LANG_UKRAINIAN, 0xBF, True, "", "")],
             0,
             "",
             LANG_UKRAINIAN,
@@ -1591,9 +1591,9 @@ def test_later_layout_context_converts_ambiguous_phrase_prefix(monkeypatch):
 
         batch.assert_called_once_with(
             [
-                (2, "ну", LANG_UKRAINIAN, 0xBF, True, "ye"),
-                (0, "", LANG_UKRAINIAN, 0x20, False, ""),
-                (5, "якись", LANG_UKRAINIAN, 0x20, False, "zrbcm"),
+                (2, "ну", LANG_UKRAINIAN, 0xBF, True, "ye", ""),
+                (0, "", LANG_UKRAINIAN, 0x20, False, "", ""),
+                (5, "якись", LANG_UKRAINIAN, 0x20, False, "zrbcm", ""),
             ],
             3,
             "час",
@@ -1871,7 +1871,9 @@ def test_keyboard_hook_keeps_layout_from_first_letter_when_layout_changes(monkey
     task = worker.enqueue.call_args.args[0]
     assert task.layout == LANG_ENGLISH
     assert task.scans == expected_scans
-    assert get_layout.call_count == 1
+    # The word layout stays the captured one; the extra probe resolves the
+    # separator character from the layout that actually types it.
+    assert get_layout.call_count == 2
 
 
 def test_keyboard_hook_captures_first_letter_immediately_after_alt_release(monkeypatch):
@@ -2261,6 +2263,147 @@ def test_autocorrect_after_layout_specific_punctuation(
     ed.drain()
 
     assert ed.text == "hello" + char
+
+
+@pytest.mark.parametrize(
+    "vk,scan,shifted,char",
+    [
+        (0xBF, 0x35, False, "."),
+        (0xBF, 0x35, True, ","),
+    ],
+)
+def test_undo_after_layout_specific_punctuation(editor, vk, scan, shifted, char):
+    """F4: undo restores the word and keeps the typed separator."""
+    from qwasda.win32 import LANG_UKRAINIAN
+
+    ed = editor()
+    ed.layout = LANG_UKRAINIAN
+    ed.type("hello")
+    ed.key(vk, scan=scan, shifted=shifted)
+    ed.insert(char)
+    ed.drain()
+    assert ed.text == "hello" + char
+
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "\u0440\u0443\u0434\u0434\u0449" + char
+
+
+@pytest.mark.parametrize("shifted,char", [(False, "/"), (True, "?")])
+def test_english_layout_punctuation_is_not_autocorrected(editor, shifted, char):
+    """F4: the English reading of the same key keeps its own character."""
+    from qwasda.win32 import LANG_ENGLISH
+
+    ed = editor()
+    ed.layout = LANG_ENGLISH
+    ed.type("hello")
+    ed.key(0xBF, scan=0x35, shifted=shifted)
+    ed.insert(char)
+    ed.drain()
+
+    assert ed.text == "hello" + char
+    assert ed.replacements == []
+
+
+def test_enter_after_layout_specific_punctuation_passes_once(editor):
+    """F4/M4.2: Enter stays physical and autocorrection is skipped."""
+    from qwasda.win32 import LANG_UKRAINIAN, VK_RETURN
+
+    ed = editor()
+    ed.layout = LANG_UKRAINIAN
+    ed.type("hello")
+    ed.key(0xBF, scan=0x35, shifted=True)
+    ed.insert(",")
+    ed.key(VK_RETURN)
+    ed.drain()
+
+    assert ed.text == "\u0440\u0443\u0434\u0434\u0449,\n"
+    assert _physical_key_count(ed, VK_RETURN) == 1
+    assert _injected_key_count(ed, VK_RETURN) == 1
+    assert ed.replacements == []
+    assert ed.worker._pending_corrections == []
+
+
+def test_separator_text_resolves_layout_specific_punctuation():
+    """F4: the resolver returns the character each layout types."""
+    from qwasda.hooks import CorrectionWorker
+    from qwasda.win32 import LANG_ENGLISH, LANG_RUSSIAN, LANG_UKRAINIAN
+
+    separator = CorrectionWorker._separator_text
+    assert separator(0x20) == " "
+    assert separator(0x0D) == "\n"
+    assert separator(0x09) == "\t"
+
+    assert separator(0xBF, False, LANG_ENGLISH) == "/"
+    assert separator(0xBF, True, LANG_ENGLISH) == "?"
+    assert separator(0x37, True, LANG_ENGLISH) == "&"
+
+    for layout in (LANG_UKRAINIAN, LANG_RUSSIAN):
+        assert separator(0xBF, False, layout) == "."
+        assert separator(0xBF, True, layout) == ","
+        assert separator(0x37, True, layout) == "?"
+        assert separator(0x34, True, layout) == ";"
+        assert separator(0x36, True, layout) == ":"
+        assert separator(0x30, False, layout) == "0"
+
+
+def test_pending_batch_keeps_layout_specific_separator(monkeypatch):
+    """F4: a race must not drop a correction because the separator differs."""
+    from qwasda import LANG_ENGLISH, LANG_UKRAINIAN
+    from qwasda.conversion import SCAN_ENG
+    from qwasda.hooks import CorrectionTask, CorrectionWorker
+
+    scan_by_char = {character: scan for scan, character in SCAN_ENG.items()}
+
+    def scans(text):
+        return [(scan_by_char[character], False) for character in text]
+
+    worker = CorrectionWorker(
+        MagicMock(),
+        MagicMock(),
+        MagicMock(min_autocorrect_len=2, min_en_to_uk=2),
+        MagicMock(return_value=LANG_ENGLISH),
+    )
+    replacements = iter(
+        [
+            ("\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN),
+            ("\u0446\u0456", LANG_UKRAINIAN),
+        ]
+    )
+    monkeypatch.setattr(
+        "qwasda.conversion.autocorrect_replacement", lambda *args: next(replacements)
+    )
+    commit = MagicMock()
+    monkeypatch.setattr(worker, "_commit_replace", commit)
+    monkeypatch.setattr("qwasda.hooks.time.sleep", lambda _seconds: None)
+    try:
+        worker._input_seq = 2
+        worker._do_auto(
+            CorrectionTask(scans("ntgth"), LANG_ENGLISH, 0xBF, True, seq=1, sep_text=",")
+        )
+        assert worker._pending_corrections == [
+            (
+                5,
+                "\u0442\u0435\u043f\u0435\u0440",
+                LANG_UKRAINIAN,
+                0xBF,
+                True,
+                "ntgth",
+                ",",
+            )
+        ]
+
+        worker._input_seq = 3
+        worker._do_auto(CorrectionTask(scans("ws"), LANG_ENGLISH, 0x20, False, seq=3, sep_text=" "))
+        commit.assert_called_once_with(
+            9,
+            "\u0442\u0435\u043f\u0435\u0440,\u0446\u0456",
+            LANG_UKRAINIAN,
+            (0x20, False),
+            source="ntgth,",
+        )
+    finally:
+        worker.shutdown()
 
 
 @pytest.mark.parametrize("line_ending", ["\n", "\r\n"])

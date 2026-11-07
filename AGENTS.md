@@ -54,9 +54,9 @@ These are user-mandated working rules.
 - **Dictionaries and learning** — preserve loader states `idle`, `loading`, `ready`, `failed`, and `cancelled`, plus `dicts_loaded`. Startup completes dictionary initialization before installing hooks. Custom dictionaries contribute through the existing loader/manager. Successful eligible manual conversion learns FORCE targets, autocorrection undo learns BLOCK exceptions, and `learned.json` uses temporary-file replacement. Preserve the compatibility facade's shared sets and path overrides.
 - **Context and private data** — native Edit/RichEdit snapshots and the separate COM reader provide text/selection context. Unreadable text stays unknown. Native UTF-16 offsets are converted to Python indices. Password text is excluded by the context readers. Configuration and learning use `%APPDATA%\Qwasda`, while diagnostics and caches use `%LOCALAPPDATA%\Qwasda`.
 
-### Known implementation limitation
+### Layout-dependent punctuation
 
-Layout-dependent punctuation remains unresolved. `_separator_text` reconstructs separators from English vk/shift tables, while another layout can type a different character at the same position. This can make the expected source suffix differ from visible text and cause guarded autocorrection to be skipped. `tests/test_phase1.py::test_autocorrect_after_layout_specific_punctuation` exposes this defect (F4). Retain the failing regression until the contract is implemented and verified. The preservation rules below remain acceptance requirements for future work.
+F4 is implemented. `_separator_text` now resolves boundary punctuation for the Ukrainian and Russian layouts, `CorrectionTask` and `_PendingCorrection` carry the resolved `sep_text`, and commit and undo reuse that text instead of rebuilding it from English vk/shift tables. `tests/test_phase1.py` covers autocorrection, pending batches, undo, the English readings of the same keys, and the Enter boundary in the simulated editor. Real Windows end-to-end verification remains a separate stage, and Shift+3 (the `№` position) is intentionally not mapped yet. The preservation rules below remain acceptance requirements for future work.
 
 ### User requirements for future changes
 

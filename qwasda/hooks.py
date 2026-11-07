@@ -283,6 +283,7 @@ class CorrectionTask:
     generation: int = 0
     caret: int | None = None
     require_boundary: bool = False
+    sep_text: str = ""
 
 
 class _StaleReplacement(Exception):
@@ -290,8 +291,16 @@ class _StaleReplacement(Exception):
 
 
 # (visible length, replacement text, target layout, separator vk,
-#  separator shifted, visible source text)
-_PendingCorrection = tuple[int, str, int, int, bool, str]
+#  separator shifted, visible source text, visible separator text)
+_PendingCorrection = tuple[int, str, int, int, bool, str, str]
+
+# Characters that Ukrainian and Russian layouts type at boundary positions
+# where the English tables below would report something else.  Both layouts
+# share the same punctuation for these keys.  Shift+3 (``№`` on real layouts)
+# is intentionally absent until it is confirmed on a live Windows layout.
+_CYRILLIC_OEM = {0xBF: "."}
+_CYRILLIC_SHIFTED_OEM = {0xBF: ","}
+_CYRILLIC_SHIFTED_DIGITS = {0x34: ";", 0x36: ":", 0x37: "?"}
 
 
 @dataclass
@@ -347,7 +356,7 @@ class CorrectionWorker:
         self._deferred_source_layout: int | None = None
         self._deferred_target_layout: int | None = None
         self._deferred_has_source_mismatch = False
-        self._last_autocorrect: tuple[list[Scan], int, int, str, int, bool] | None = None
+        self._last_autocorrect: tuple[list[Scan], int, int, str, int, bool, str] | None = None
         self._autocorrect_undo_available = False
         self._last_manual: tuple[list[PhraseSegment], int, int] | None = None
         self._manual_undo_available = False
@@ -543,6 +552,7 @@ class CorrectionWorker:
                             task.sep_vk,
                             task.sep_shifted,
                             self._scans_to_layout(task.scans, task.layout),
+                            task.sep_text,
                         )
                     )
                 elif self._pending_corrections:
@@ -564,6 +574,7 @@ class CorrectionWorker:
                             task.sep_vk,
                             task.sep_shifted,
                             self._scans_to_layout(task.scans, task.layout),
+                            task.sep_text,
                         )
                     )
                 else:
@@ -617,6 +628,7 @@ class CorrectionWorker:
                         converted,
                         task.sep_vk,
                         task.sep_shifted,
+                        task.sep_text,
                     )
                     self._autocorrect_undo_available = True
                 else:
@@ -644,10 +656,10 @@ class CorrectionWorker:
         total_bs = (1 if cur_sep_vk else 0) + cur_len
         text_parts: list[str] = []
         source_parts: list[str] = []
-        for orig_len, ptext, _, psep_vk, psep_shifted, psource in pending:
+        for orig_len, ptext, _, psep_vk, _psep_shifted, psource, psep_text in pending:
             total_bs += orig_len + (1 if psep_vk else 0)
-            text_parts.append(ptext + self._separator_text(psep_vk, psep_shifted))
-            source_parts.append(psource + self._separator_text(psep_vk, psep_shifted))
+            text_parts.append(ptext + psep_text)
+            source_parts.append(psource + psep_text)
 
         task = self._active_task
         cur_visible_len = cur_len + (1 if cur_sep_vk else 0)
@@ -664,7 +676,7 @@ class CorrectionWorker:
         )
 
     @staticmethod
-    def _separator_text(vk: int, shifted: bool = False) -> str:
+    def _separator_text(vk: int, shifted: bool = False, layout: int = 0) -> str:
         if not vk:
             return ""
         if vk in (VK_SPACE, VK_RETURN, VK_TAB):
@@ -673,8 +685,15 @@ class CorrectionWorker:
                   0xBF: "/", 0xC0: "`", 0xDB: "[", 0xDC: "\\", 0xDD: "]", 0xDE: "'"}
         shifted_chars = {0xBA: ":", 0xBB: "+", 0xBC: "<", 0xBD: "_", 0xBE: ">",
                          0xBF: "?", 0xC0: "~", 0xDB: "{", 0xDC: "|", 0xDD: "}", 0xDE: '"'}
+        cyrillic = layout in (LANG_UKRAINIAN, LANG_RUSSIAN)
         if 0x30 <= vk <= 0x39:
+            if shifted and cyrillic and vk in _CYRILLIC_SHIFTED_DIGITS:
+                return _CYRILLIC_SHIFTED_DIGITS[vk]
             return ")!@#$%^&*("[vk - 0x30] if shifted else chr(vk)
+        if cyrillic:
+            cyrillic_chars = _CYRILLIC_SHIFTED_OEM if shifted else _CYRILLIC_OEM
+            if vk in cyrillic_chars:
+                return cyrillic_chars[vk]
         return (shifted_chars if shifted else normal).get(vk, "")
 
     def _segments_text(self, segments: list[PhraseSegment]) -> str:
@@ -682,9 +701,15 @@ class CorrectionWorker:
             *(value if isinstance(value, tuple) else (value, False)))
             for kind, value in segments)
 
-    def _commit_replace(self, strip_len: int, text: str, target: int,
-                        separator: tuple[int, bool] = (0, False),
-                        source: str | None = None) -> None:
+    def _commit_replace(
+        self,
+        strip_len: int,
+        text: str,
+        target: int,
+        separator: tuple[int, bool] = (0, False),
+        source: str | None = None,
+        sep_text: str | None = None,
+    ) -> None:
         task = self._active_task
         if task is None or task.context is None or strip_len <= 0:
             raise _StaleReplacement("Missing current input range")
@@ -751,7 +776,10 @@ class CorrectionWorker:
                 raise
             vk, shifted = separator
             final_key = separator if vk in (VK_RETURN, VK_TAB) else (0, False)
-            payload = text if final_key[0] else text + self._separator_text(vk, shifted)
+            resolved_sep = sep_text
+            if resolved_sep is None:
+                resolved_sep = task.sep_text or self._separator_text(vk, shifted)
+            payload = text if final_key[0] else text + resolved_sep
             try:
                 send_replacement(strip_len, payload, final_key)
             except Exception:
@@ -1014,6 +1042,7 @@ class CorrectionWorker:
                         task.sep_vk,
                         task.sep_shifted,
                         "",
+                        task.sep_text,
                     )
                 )
                 return True
@@ -1046,6 +1075,7 @@ class CorrectionWorker:
                         task.sep_vk,
                         task.sep_shifted,
                         self._scans_to_layout(task.scans, task.layout),
+                        task.sep_text,
                     )
                 )
                 # Bound both retained text and eventual backspace range.
@@ -1095,6 +1125,7 @@ class CorrectionWorker:
                 task.sep_vk,
                 task.sep_shifted,
                 self._scans_to_layout(task.scans, task.layout),
+                task.sep_text,
             )
         )
         return True
@@ -1137,7 +1168,15 @@ class CorrectionWorker:
         info = self._last_autocorrect
         if not info:
             return
-        orig_scans, from_layout, to_layout, converted, sep_vk, sep_shifted = info
+        (
+            orig_scans,
+            from_layout,
+            to_layout,
+            converted,
+            sep_vk,
+            sep_shifted,
+            sep_text,
+        ) = info
         from .conversion import scans_to_eng, scans_to_ukr
 
         if from_layout == LANG_UKRAINIAN:
@@ -1149,8 +1188,15 @@ class CorrectionWorker:
         else:
             orig_text = scans_to_eng(orig_scans)
 
-        suffix = converted + self._separator_text(sep_vk, sep_shifted)
-        self._commit_replace(len(suffix), orig_text, from_layout, (sep_vk, sep_shifted), suffix)
+        suffix = converted + sep_text
+        self._commit_replace(
+            len(suffix),
+            orig_text,
+            from_layout,
+            (sep_vk, sep_shifted),
+            suffix,
+            sep_text=sep_text,
+        )
 
         if self.config.learning_enabled:
             self.learning.learn_block_word(orig_text.lower(), from_layout)
@@ -1304,6 +1350,9 @@ class KeyboardHook:
             snapshot_current = context.text[:context.end].endswith(source)
         caret = context.end if snapshot_current else None
         require_boundary = require_boundary or not snapshot_current
+        # The separator character is produced by the layout that types it, so
+        # resolve it from the foreground layout instead of the English vk table.
+        sep_text = self.worker._separator_text(sep_vk, sep_shifted, self.get_layout(True) or layout)
         if caret is not None and sep_vk:
             caret += 1
         self.worker.enqueue(
@@ -1316,12 +1365,14 @@ class KeyboardHook:
                 is_manual=False,
                 input_reserved=False,
                 context=context,
-                history=self.worker._segments_text(self.worker._render_phrase(
-                    self.phrase_buffer.copy(), layout)) +
-                    self.worker._separator_text(sep_vk, sep_shifted),
+                history=self.worker._segments_text(
+                    self.worker._render_phrase(self.phrase_buffer.copy(), layout)
+                )
+                + sep_text,
                 generation=self.worker._context_generation,
                 caret=caret,
                 require_boundary=require_boundary,
+                sep_text=sep_text,
             )
         )
 
