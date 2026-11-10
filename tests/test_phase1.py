@@ -304,9 +304,15 @@ def test_editor_changed_text_without_physical_keys_cancels_replacement(editor):
     ed = editor()
     ed.type("size L")
     ed.double_ctrl()
+    task = ed.tasks.pop()
     ed.text = "other text"  # An app replaced the content without a key event.
-    ed.caret = len(ed.text)
-    ed.drain()
+    ed.caret = len("size L")  # Keep the caret so the visible suffix is checked.
+    try:
+        with pytest.raises(ed.hooks._StaleReplacement) as stale:
+            ed.worker._do_manual(task)
+        assert str(stale.value) == "Visible suffix differs from observed input"
+    finally:
+        ed.worker._correcting = False
     assert ed.text == "other text"
 
 
@@ -540,8 +546,14 @@ def test_editor_opaque_context_skips_destructive_replacement(editor, monkeypatch
     ed = editor()
     ed.type("size L")
     ed.double_ctrl()
+    task = ed.tasks.pop()
     monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args, **kw: InputContext(1, 2))
-    ed.drain()
+    try:
+        with pytest.raises(ed.hooks._StaleReplacement) as stale:
+            ed.worker._do_manual(task)
+        assert str(stale.value) == "Editor cannot confirm the replacement range"
+    finally:
+        ed.worker._correcting = False
     assert ed.text == "size L"
 
 

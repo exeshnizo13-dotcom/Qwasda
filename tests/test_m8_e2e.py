@@ -12,6 +12,7 @@ profile path overrides live only inside ``monkeypatch``.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -21,7 +22,7 @@ import pytest
 from qwasda import learning as learning_module
 from qwasda.config import ConfigManager
 from qwasda.dicts import DictionaryLoader
-from qwasda.hooks import CorrectionTask, CorrectionWorker
+from qwasda.hooks import CorrectionTask, CorrectionWorker, _StaleReplacement
 from qwasda.learning import LearningManager
 from qwasda.win32 import (
     LANG_ENGLISH,
@@ -238,6 +239,184 @@ def test_profile_b_corrects_both_words_without_blocks(
     assert eue_result == "угу"
 
 
+def test_undo_loop_blocks_original_ghbdsn_after_autocorrect(
+    isolated_profile: Path,
+    dict_loader: DictionaryLoader,
+    fresh_learning_state,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Auto-correct, manual undo, and the next auto-correct form one loop."""
+
+    from qwasda import hooks as hooks_module
+
+    config_manager = ConfigManager(app_dir=str(isolated_profile))
+    config_manager.load()
+    learning = LearningManager(config_manager.config)
+    text = "ghbdsn "
+    caret = len(text)
+    current_layout = LANG_ENGLISH
+    replacements: list[str] = []
+    layout_switches: list[int] = []
+    worker = CorrectionWorker(
+        dict_loader=dict_loader,
+        learning=learning,
+        config=config_manager.config,
+        get_layout_func=lambda _force: current_layout,
+    )
+
+    def context(_read_text: bool = False, **_kwargs: object) -> InputContext:
+        return InputContext(1, 2, text, caret, caret)
+
+    monkeypatch.setattr(hooks_module, "get_input_context", context)
+
+    def set_layout(layout: int) -> None:
+        nonlocal current_layout
+        current_layout = layout
+        layout_switches.append(layout)
+
+    def replace(strip: int, payload: str, _sep: tuple[int, bool] = (0, False)) -> None:
+        nonlocal text, caret
+        text = text[:-strip] + payload
+        caret = len(text)
+        replacements.append(payload)
+
+    monkeypatch.setattr(hooks_module, "set_foreground_layout", set_layout)
+    monkeypatch.setattr(hooks_module, "send_replacement", replace)
+    monkeypatch.setattr(worker, "_dispatch_commit", lambda commit: commit())
+
+    try:
+        first_seq = worker.increment_seq()
+        worker._do_auto(
+            CorrectionTask(
+                scans=list(_GHBDSON_SCANS),
+                layout=LANG_ENGLISH,
+                sep_vk=_SPACE,
+                sep_shifted=False,
+                seq=first_seq,
+                context=context(True),
+                history=text,
+                caret=caret,
+                sep_text=" ",
+            )
+        )
+        assert text == f"{_PRYVIT} "
+        assert replacements == [f"{_PRYVIT} "]
+        assert layout_switches == [LANG_UKRAINIAN]
+        assert worker._autocorrect_undo_available is True
+
+        manual_seq = worker.increment_seq()
+        worker._do_manual(
+            CorrectionTask(
+                scans=[],
+                layout=LANG_UKRAINIAN,
+                sep_vk=0,
+                sep_shifted=False,
+                seq=manual_seq,
+                is_manual=True,
+                context=context(True),
+                history=text,
+                caret=caret,
+            )
+        )
+        assert text == "ghbdsn "
+        assert replacements == [f"{_PRYVIT} ", "ghbdsn "]
+        assert layout_switches == [LANG_UKRAINIAN, LANG_ENGLISH]
+        learned_path = isolated_profile / "learned.json"
+        assert learned_path.resolve().is_relative_to(isolated_profile.resolve())
+        learned = json.loads(learned_path.read_text(encoding="utf-8"))
+        assert learned["block_en"] == ["ghbdsn"]
+
+        next_seq = worker.increment_seq()
+        worker._do_auto(
+            CorrectionTask(
+                scans=list(_GHBDSON_SCANS),
+                layout=LANG_ENGLISH,
+                sep_vk=_SPACE,
+                sep_shifted=False,
+                seq=next_seq,
+                context=context(True),
+                history=text,
+                caret=caret,
+                sep_text=" ",
+            )
+        )
+        assert text == "ghbdsn "
+        assert replacements == [f"{_PRYVIT} ", "ghbdsn "]
+        assert layout_switches == [LANG_UKRAINIAN, LANG_ENGLISH]
+    finally:
+        worker.shutdown()
+
+
+def test_stale_correction_logs_metadata_without_user_text(
+    isolated_profile: Path,
+    dict_loader: DictionaryLoader,
+    fresh_learning_state,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """The skipped-correction log carries only queue and task metadata."""
+
+    learning = _load_learning(isolated_profile, None)
+    worker = CorrectionWorker(
+        dict_loader=dict_loader,
+        learning=learning,
+        config=MagicMock(
+            min_autocorrect_len=2,
+            min_en_to_uk=2,
+            learning_enabled=False,
+            ru_to_uk_enabled=True,
+        ),
+        get_layout_func=MagicMock(return_value=LANG_ENGLISH),
+    )
+    task = CorrectionTask(
+        scans=[(0x22, False), (0x23, False), (0x30, False)],
+        layout=LANG_UKRAINIAN,
+        sep_vk=_SPACE,
+        sep_shifted=False,
+        seq=7,
+        is_manual=True,
+        history="private-user-text",
+        generation=5,
+        caret=3,
+        require_boundary=True,
+        sep_text="private-separator",
+    )
+    worker._input_seq = 8
+    worker._context_generation = 6
+    caplog.set_level(logging.INFO, logger="qwasda.correction")
+
+    def stale(_task: CorrectionTask) -> None:
+        raise _StaleReplacement("test stale range")
+
+    monkeypatch.setattr(worker, "_do_manual", stale)
+
+    try:
+        worker.enqueue(task)
+        worker._queue.join()
+    finally:
+        worker.shutdown()
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "qwasda.correction"
+        and record.getMessage() == "Correction skipped: test stale range"
+    ]
+    assert len(records) == 1
+    extra = records[0].__dict__
+    assert extra["input_seq"] == 8
+    assert extra["context_generation"] == 6
+    assert extra["task_seq"] == 7
+    assert extra["task_generation"] == 5
+    assert extra["caret"] == 3
+    assert extra["require_boundary"] is True
+    assert extra["scan_count"] == 3
+    assert extra["layout"] == LANG_UKRAINIAN
+    assert extra["manual"] is True
+    assert "private-user-text" not in repr(extra)
+    assert "private-separator" not in repr(extra)
+
+
 def test_editor_should_accept_punctuation_after_word(
     isolated_profile: Path,
     dict_loader: DictionaryLoader,
@@ -249,7 +428,6 @@ def test_editor_should_accept_punctuation_after_word(
     learning = _load_learning(isolated_profile, None)
     from qwasda.hooks import CorrectionTask, CorrectionWorker
 
-    scans = _GHBDSON_SCANS
     text = "ghbdsn,"
     caret = len(text)
     config = MagicMock(
@@ -274,7 +452,7 @@ def test_editor_should_accept_punctuation_after_word(
         )
         monkeypatch.setattr(worker, "_dispatch_commit", lambda commit: commit())
         task = CorrectionTask(
-            scans=scans,
+            scans=list(_GHBDSON_SCANS),
             layout=LANG_ENGLISH,
             sep_vk=0xBC,
             sep_shifted=False,

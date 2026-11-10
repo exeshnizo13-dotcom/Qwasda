@@ -459,7 +459,21 @@ class CorrectionWorker:
                 else:
                     self._do_auto(task)
             except _StaleReplacement as error:
-                self._logger.info("Correction skipped: %s", error)
+                self._logger.info(
+                    "Correction skipped: %s",
+                    error,
+                    extra={
+                        "input_seq": self._input_seq,
+                        "context_generation": self._context_generation,
+                        "task_seq": task.seq,
+                        "task_generation": task.generation,
+                        "caret": task.caret,
+                        "require_boundary": task.require_boundary,
+                        "scan_count": len(task.scans),
+                        "layout": task.layout,
+                        "manual": task.is_manual,
+                    },
+                )
                 self._pending_corrections.clear()
                 self._clear_deferred_prefix()
                 self.clear_autocorrect_undo()
