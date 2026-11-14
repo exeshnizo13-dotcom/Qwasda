@@ -569,6 +569,96 @@ def test_editor_temporarily_unreadable_hook_context_does_not_disable_auto(editor
     assert ed.layout == 0x0422
 
 
+def test_editor_ambiguous_start_is_confirmed_by_next_wrong_layout_word(editor):
+    ed = editor()
+    ed.worker.dict_loader.contains_en = lambda word: word in {"yt", "hello"}
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"не", "зрозуміти"}
+    ed.type("yt phjpevsnb ")
+    ed.drain()
+    assert ed.text == "не зрозуміти "
+    assert ed.layout == 0x0422
+
+
+def test_editor_unreadable_worker_context_retains_run_until_next_boundary(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.type("ghbdsn ")
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args, **kw: InputContext(1, 2))
+    ed.drain()
+    assert ed.text == "ghbdsn "
+    assert ed.layout == 0x0409
+    monkeypatch.setattr(ed.hooks, "get_input_context", ed.context)
+    ed.type("xfc ")
+    ed.drain()
+    assert ed.text == "привіт час "
+    assert ed.layout == 0x0422
+
+
+@pytest.mark.parametrize("cancel", ["navigation", "focus", "selection", "changed_text"])
+def test_editor_deferred_unreadable_range_is_revalidated(editor, monkeypatch, cancel):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.type("ghbdsn ")
+    monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args, **kw: InputContext(1, 2))
+    ed.drain()
+    assert ed.worker._pending_corrections
+    monkeypatch.setattr(ed.hooks, "get_input_context", ed.context)
+    if cancel == "navigation":
+        ed.key(0x24)
+        ed.key(0x23)
+    ed.type("xfc ")
+    if cancel == "focus":
+        monkeypatch.setattr(ed.hooks, "get_input_context", lambda *args, **kw: InputContext(3, 4))
+    elif cancel == "selection":
+        monkeypatch.setattr(ed.hooks, "get_input_context",
+                            lambda *args, **kw: InputContext(1, 2, ed.text, 0, ed.caret))
+    elif cancel == "changed_text":
+        ed.text = "HELLO! " + ed.text[7:]
+    ed.drain()
+    if cancel == "navigation":
+        assert ed.text == "ghbdsn час "
+    else:
+        assert ed.text == ("HELLO! " if cancel == "changed_text" else "ghbdsn ") + "xfc "
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_codex_like_field_recovers_entire_latin_start(editor, monkeypatch):
+    from qwasda.conversion import scans_to_ukr
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    words = ("yt", "vje", "phjpevsnb")
+    expected = [scans_to_ukr([(ed.scan_by_char[ch], False) for ch in word]) for word in words]
+    ed.worker.dict_loader.contains_en = lambda word: word == "yt"
+    ed.worker.dict_loader.contains_uk = lambda word: word in expected
+    def opaque(*args, **kw):
+        return InputContext(1, 2)
+    monkeypatch.setattr(ed.hooks, "get_input_context", opaque)
+    for word in words[:2]:
+        ed.type(word + " ")
+        ed.drain()
+    assert ed.text == "yt vje "
+    ed.type(words[2] + " ")
+    monkeypatch.setattr(ed.hooks, "get_input_context", ed.context)
+    ed.drain()
+    assert ed.text == " ".join(expected) + " "
+    assert ed.layout == 0x0422
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_immediate_english_name_preserves_valid_ukrainian_start(editor):
+    ed = editor()
+    ed.set_layout(0x0422)
+    ed.worker.dict_loader.contains_en = lambda word: word == "wt"
+    ed.worker.dict_loader.contains_uk = lambda word: word == "це"
+    ed.worker.learning.force_en = {"clanfolk"}
+    ed.type("wt clanfolk ")
+    ed.drain()
+    assert ed.text == "це clanfolk "
+
+
 def test_editor_hook_snapshot_lag_does_not_disable_auto(editor, monkeypatch):
     from qwasda.win32 import InputContext
     ed = editor()
@@ -1558,7 +1648,10 @@ def test_empty_space_flushes_pending_word_terminated_by_punctuation(monkeypatch)
             "",
         )
         assert worker._pending_corrections == []
-        sleeper.assert_called_once_with(0.03)
+        # The stale first word (seq=1 vs current seq=2) only accumulates a
+        # pending range; sleeping for it would build a backlog during fast
+        # typing.
+        sleeper.assert_not_called()
     finally:
         worker.shutdown()
 

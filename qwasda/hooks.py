@@ -290,6 +290,10 @@ class _StaleReplacement(Exception):
     """The prepared range no longer belongs to the current input context."""
 
 
+class _UnreadableReplacement(_StaleReplacement):
+    """The same focused editor cannot currently expose its text."""
+
+
 # (visible length, replacement text, target layout, separator vk,
 #  separator shifted, visible source text, visible separator text,
 #  separator text used in the replacement payload)
@@ -523,7 +527,10 @@ class CorrectionWorker:
             # space after ``Здається,``); it is already visible by the time the
             # worker reaches it.  Waiting again let the second word start and
             # unnecessarily postponed correction until that word's boundary.
-            if task.scans:
+            if task.scans and self.get_seq() == task.seq:
+                # Older tasks only accumulate a pending range; sleeping for
+                # every queued word builds a backlog during fast typing for
+                # no benefit.
                 time.sleep(0.03)
 
             # Use the source layout captured by the hook at the word boundary.
@@ -608,67 +615,97 @@ class CorrectionWorker:
             # Clear phrase buffer - auto-correct "settles" the text
             # (handled by engine)
 
-            if converted is None or target is None:
-                # Current word OK, but have pending - apply them
-                pending_target = pending[-1][2]
-                cur_text, pending_target = self._pending_passthrough(task, pending_target)
-                self._replace_batch(
-                    pending,
-                    len(task.scans),
-                    cur_text,
-                    pending_target,
-                    task.sep_vk,
-                    task.sep_shifted,
-                    task.sep_text,
-                )
-                self.clear_autocorrect_undo()
-            elif pending:
-                self._replace_batch(
-                    pending,
-                    len(task.scans),
-                    converted,
-                    target,
-                    task.sep_vk,
-                    task.sep_shifted,
-                    self._sep_payload_text(
-                        task.sep_vk, task.sep_shifted, task.layout, target
-                    ),
-                )
-                self.clear_autocorrect_undo()
-                if self.statistics:
-                    self.statistics.record_layout_switch()
-                    self.statistics.record_autocorrection(len(pending) + 1)
-            else:
-                payload_sep = self._sep_payload_text(
-                    task.sep_vk, task.sep_shifted, task.layout, target
-                )
-                self._replace_single(
-                    len(task.scans) + sep_len,
-                    converted,
-                    target,
-                    task.sep_vk,
-                    task.sep_shifted,
-                    payload_sep,
-                )
-                # Enable undo for single auto-correct
-                if self.config.learning_enabled:
-                    self._last_autocorrect = (
-                        list(task.scans),
-                        layout,
-                        target,
-                        converted,
+            try:
+                if converted is None or target is None:
+                    # Current word OK, but have pending - apply them
+                    pending_target = pending[-1][2]
+                    cur_text, pending_target = self._pending_passthrough(task, pending_target)
+                    self._replace_batch(
+                        pending,
+                        len(task.scans),
+                        cur_text,
+                        pending_target,
                         task.sep_vk,
                         task.sep_shifted,
                         task.sep_text,
+                    )
+                    self.clear_autocorrect_undo()
+                elif pending:
+                    self._replace_batch(
+                        pending,
+                        len(task.scans),
+                        converted,
+                        target,
+                        task.sep_vk,
+                        task.sep_shifted,
+                        self._sep_payload_text(
+                            task.sep_vk, task.sep_shifted, task.layout, target
+                        ),
+                    )
+                    self.clear_autocorrect_undo()
+                    if self.statistics:
+                        self.statistics.record_layout_switch()
+                        self.statistics.record_autocorrection(len(pending) + 1)
+                else:
+                    payload_sep = self._sep_payload_text(
+                        task.sep_vk, task.sep_shifted, task.layout, target
+                    )
+                    self._replace_single(
+                        len(task.scans) + sep_len,
+                        converted,
+                        target,
+                        task.sep_vk,
+                        task.sep_shifted,
                         payload_sep,
                     )
-                    self._autocorrect_undo_available = True
-                else:
-                    self.clear_autocorrect_undo()
-                if self.statistics:
-                    self.statistics.record_layout_switch()
-                    self.statistics.record_autocorrection()
-
+                    # Enable undo for single auto-correct
+                    if self.config.learning_enabled:
+                        self._last_autocorrect = (
+                            list(task.scans),
+                            layout,
+                            target,
+                            converted,
+                            task.sep_vk,
+                            task.sep_shifted,
+                            task.sep_text,
+                            payload_sep,
+                        )
+                        self._autocorrect_undo_available = True
+                    else:
+                        self.clear_autocorrect_undo()
+                    if self.statistics:
+                        self.statistics.record_layout_switch()
+                        self.statistics.record_autocorrection()
+            except _UnreadableReplacement:
+                # UIA can temporarily fail in an Electron input field. Keep
+                # the contiguous run for the next boundary, where a fresh
+                # snapshot must validate the entire suffix before replacing.
+                # Enter/Tab tasks never reach this path: the hook lets their
+                # physical action through without queueing a correction.
+                if task.generation == self._context_generation:
+                    if converted is None or target is None:
+                        retained_text, retained_target = self._pending_passthrough(
+                            task, pending[-1][2]
+                        )
+                    else:
+                        retained_text, retained_target = converted, target
+                    self._pending_corrections = pending + [
+                        (
+                            len(task.scans),
+                            retained_text,
+                            retained_target,
+                            task.sep_vk,
+                            task.sep_shifted,
+                            self._scans_to_layout(task.scans, task.layout),
+                            task.sep_text,
+                            self._sep_payload_text(
+                                task.sep_vk, task.sep_shifted, task.layout, retained_target
+                            ),
+                        )
+                    ]
+                    if len(self._pending_corrections) > 64:
+                        self._pending_corrections.clear()
+                self._logger.info("Correction deferred: editor text is temporarily unavailable")
             self._correcting = False
 
     def _replace_single(
@@ -783,7 +820,7 @@ class CorrectionWorker:
             if context is None or context.identity != task.context.identity:
                 raise _StaleReplacement("Focus changed")
             if context.text is None:
-                raise _StaleReplacement("Editor cannot confirm the replacement range")
+                raise _UnreadableReplacement("Editor cannot confirm the replacement range")
             if context.start != context.end or context.start is None:
                 raise _StaleReplacement("Selection changed")
             if task.context.element_id is not None and context.element_id != task.context.element_id:
@@ -1086,11 +1123,21 @@ class CorrectionWorker:
             # may start with a word valid in both physical readings; treating
             # the final English name as confirmation rewrites the whole
             # Ukrainian sentence.  Require an actual source-language mismatch
-            # inside the retained run before a correction can confirm it.
+            # inside the retained run or the confirming word itself. A forced
+            # conversion of a valid source word is not language evidence.
+            current_source_mismatch = False
+            if (converted is not None and target == target_layout
+                    and task.layout == source_layout == LANG_ENGLISH):
+                # Short English dictionary abbreviations such as "yt" can
+                # mean a common Ukrainian word ("не"). The next unambiguous
+                # Ukrainian word confirms that reading. Do not apply this
+                # inference to a Ukrainian prefix followed by an English name.
+                source = scans_to_eng(task.scans).lower()
+                current_source_mismatch = bool(source) and not self.dict_loader.contains_en(source)
             correction_confirms = (
                 converted is not None
                 and target == target_layout
-                and self._deferred_has_source_mismatch
+                and (self._deferred_has_source_mismatch or current_source_mismatch)
             )
             if layout_confirms or correction_confirms:
                 self._pending_corrections = (
