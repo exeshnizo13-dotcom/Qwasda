@@ -52,6 +52,33 @@ def worker():
     instance.shutdown()
 
 
+def test_sep_payload_text_rereads_only_target_punctuation(worker):
+    """M9: EN→cyrillic corrections re-read punctuation separators in the target.
+
+    Keys whose target reading is punctuation (``/``→``.``, Shift+4→``;``)
+    are re-read; keys whose target reading is a letter (``;``→``ж``) and
+    cyrillic-source conversions keep the visible reading.
+    """
+    cases = (
+        (0x20, False, LANG_ENGLISH, LANG_UKRAINIAN, " "),
+        (0xBF, False, LANG_ENGLISH, LANG_UKRAINIAN, "."),
+        (0xBF, True, LANG_ENGLISH, LANG_UKRAINIAN, ","),
+        (0x34, True, LANG_ENGLISH, LANG_UKRAINIAN, ";"),
+        (0x36, True, LANG_ENGLISH, LANG_UKRAINIAN, ":"),
+        (0x37, True, LANG_ENGLISH, LANG_UKRAINIAN, "?"),
+        (0x34, True, LANG_ENGLISH, LANG_RUSSIAN, ";"),
+        # Letters in the target layout keep the source reading (SCN-07/08).
+        (0xBA, False, LANG_ENGLISH, LANG_UKRAINIAN, ";"),
+        (0xBE, False, LANG_ENGLISH, LANG_UKRAINIAN, "."),
+        # Cyrillic-source conversions keep the visible reading (SCN-04/05/11).
+        (0xBF, False, LANG_UKRAINIAN, LANG_ENGLISH, "."),
+        (0xBE, False, LANG_UKRAINIAN, LANG_ENGLISH, "."),
+        (0xBA, False, LANG_UKRAINIAN, LANG_ENGLISH, ";"),
+    )
+    for vk, shifted, source, target, expected in cases:
+        assert worker._sep_payload_text(vk, shifted, source, target) == expected
+
+
 def test_physical_boundary_scans_resolve_per_layout():
     """F4: the same physical scan has the correct reading in each layout."""
     cases = (
@@ -96,8 +123,8 @@ def test_pending_batch_reuses_each_resolved_separator_in_text_and_source(worker,
         sep_text=" ",
     )
     pending = [
-        (5, "тепер", LANG_UKRAINIAN, 0xBF, True, "ntgth", ","),
-        (2, "ці", LANG_UKRAINIAN, 0x20, False, "ws", " "),
+        (5, "тепер", LANG_UKRAINIAN, 0xBF, True, "ntgth", ",", ","),
+        (2, "ці", LANG_UKRAINIAN, 0x20, False, "ws", " ", " "),
     ]
 
     worker._replace_batch(
@@ -115,6 +142,7 @@ def test_pending_batch_reuses_each_resolved_separator_in_text_and_source(worker,
         LANG_UKRAINIAN,
         (0x20, False),
         source="ntgth,ws xfc ",
+        sep_text=None,
     )
 
 
@@ -132,6 +160,7 @@ def test_undo_autocorrect_reuses_resolved_separator_text(worker, monkeypatch):
         converted,
         0xBF,
         True,
+        ",",
         ",",
     )
     worker._autocorrect_undo_available = True
@@ -152,8 +181,8 @@ def test_undo_autocorrect_reuses_resolved_separator_text(worker, monkeypatch):
 
 def test_clear_pending_invalidates_generation_and_deferred_context(worker):
     """Invalidation advances freshness before async state is consumed."""
-    worker._pending_corrections = [(2, "ці", LANG_UKRAINIAN, 0x20, False, "ws", " ")]
-    worker._deferred_prefix = [(2, "ну", LANG_UKRAINIAN, 0x20, False, "ye", " ")]
+    worker._pending_corrections = [(2, "ці", LANG_UKRAINIAN, 0x20, False, "ws", " ", " ")]
+    worker._deferred_prefix = [(2, "ну", LANG_UKRAINIAN, 0x20, False, "ye", " ", " ")]
     worker._deferred_source_layout = LANG_ENGLISH
     worker._deferred_target_layout = LANG_UKRAINIAN
     worker._deferred_has_source_mismatch = True

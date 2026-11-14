@@ -291,8 +291,9 @@ class _StaleReplacement(Exception):
 
 
 # (visible length, replacement text, target layout, separator vk,
-#  separator shifted, visible source text, visible separator text)
-_PendingCorrection = tuple[int, str, int, int, bool, str, str]
+#  separator shifted, visible source text, visible separator text,
+#  separator text used in the replacement payload)
+_PendingCorrection = tuple[int, str, int, int, bool, str, str, str]
 
 # Characters that Ukrainian and Russian layouts type at boundary positions
 # where the English tables below would report something else.  Both layouts
@@ -356,7 +357,7 @@ class CorrectionWorker:
         self._deferred_source_layout: int | None = None
         self._deferred_target_layout: int | None = None
         self._deferred_has_source_mismatch = False
-        self._last_autocorrect: tuple[list[Scan], int, int, str, int, bool, str] | None = None
+        self._last_autocorrect: tuple[list[Scan], int, int, str, int, bool, str, str] | None = None
         self._autocorrect_undo_available = False
         self._last_manual: tuple[list[PhraseSegment], int, int] | None = None
         self._manual_undo_available = False
@@ -567,6 +568,9 @@ class CorrectionWorker:
                             task.sep_shifted,
                             self._scans_to_layout(task.scans, task.layout),
                             task.sep_text,
+                            self._sep_payload_text(
+                                task.sep_vk, task.sep_shifted, task.layout, target
+                            ),
                         )
                     )
                 elif self._pending_corrections:
@@ -588,6 +592,7 @@ class CorrectionWorker:
                             task.sep_vk,
                             task.sep_shifted,
                             self._scans_to_layout(task.scans, task.layout),
+                            task.sep_text,
                             task.sep_text,
                         )
                     )
@@ -614,6 +619,7 @@ class CorrectionWorker:
                     pending_target,
                     task.sep_vk,
                     task.sep_shifted,
+                    task.sep_text,
                 )
                 self.clear_autocorrect_undo()
             elif pending:
@@ -624,14 +630,25 @@ class CorrectionWorker:
                     target,
                     task.sep_vk,
                     task.sep_shifted,
+                    self._sep_payload_text(
+                        task.sep_vk, task.sep_shifted, task.layout, target
+                    ),
                 )
                 self.clear_autocorrect_undo()
                 if self.statistics:
                     self.statistics.record_layout_switch()
                     self.statistics.record_autocorrection(len(pending) + 1)
             else:
+                payload_sep = self._sep_payload_text(
+                    task.sep_vk, task.sep_shifted, task.layout, target
+                )
                 self._replace_single(
-                    len(task.scans) + sep_len, converted, target, task.sep_vk, task.sep_shifted
+                    len(task.scans) + sep_len,
+                    converted,
+                    target,
+                    task.sep_vk,
+                    task.sep_shifted,
+                    payload_sep,
                 )
                 # Enable undo for single auto-correct
                 if self.config.learning_enabled:
@@ -643,6 +660,7 @@ class CorrectionWorker:
                         task.sep_vk,
                         task.sep_shifted,
                         task.sep_text,
+                        payload_sep,
                     )
                     self._autocorrect_undo_available = True
                 else:
@@ -654,9 +672,17 @@ class CorrectionWorker:
             self._correcting = False
 
     def _replace_single(
-        self, strip_len: int, text: str, target_layout: int, sep_vk: int, sep_shifted: bool
+        self,
+        strip_len: int,
+        text: str,
+        target_layout: int,
+        sep_vk: int,
+        sep_shifted: bool,
+        sep_text: str | None = None,
     ) -> None:
-        self._commit_replace(strip_len, text, target_layout, (sep_vk, sep_shifted))
+        self._commit_replace(
+            strip_len, text, target_layout, (sep_vk, sep_shifted), sep_text=sep_text
+        )
 
     def _replace_batch(
         self,
@@ -666,13 +692,14 @@ class CorrectionWorker:
         cur_target: int,
         cur_sep_vk: int,
         cur_sep_shifted: bool,
+        cur_sep_text: str | None = None,
     ) -> None:
         total_bs = (1 if cur_sep_vk else 0) + cur_len
         text_parts: list[str] = []
         source_parts: list[str] = []
-        for orig_len, ptext, _, psep_vk, _psep_shifted, psource, psep_text in pending:
-            total_bs += orig_len + (1 if psep_vk else 0)
-            text_parts.append(ptext + psep_text)
+        for orig_len, ptext, _, _psep_vk, _psep_shifted, psource, psep_text, psep_payload in pending:
+            total_bs += orig_len + (1 if _psep_vk else 0)
+            text_parts.append(ptext + psep_payload)
             source_parts.append(psource + psep_text)
 
         task = self._active_task
@@ -687,6 +714,7 @@ class CorrectionWorker:
             cur_target,
             (cur_sep_vk, cur_sep_shifted),
             source="".join(source_parts),
+            sep_text=cur_sep_text,
         )
 
     @staticmethod
@@ -709,6 +737,26 @@ class CorrectionWorker:
             if vk in cyrillic_chars:
                 return cyrillic_chars[vk]
         return (shifted_chars if shifted else normal).get(vk, "")
+
+    def _sep_payload_text(
+        self, sep_vk: int, sep_shifted: bool, source_layout: int, target_layout: int
+    ) -> str:
+        """Separator text as it must appear in the replacement payload.
+
+        The visible separator is typed by the source layout.  After an
+        EN→cyrillic correction the same physical key is re-read in the
+        target layout (``/`` becomes ``.``).  The resolver only re-reads
+        punctuation positions, so keys that are letters in the target
+        layout (``;``/``ж``, ``.``/``ю``) keep the source reading.
+        """
+        visible = self._separator_text(sep_vk, sep_shifted, source_layout)
+        if not sep_vk or not visible or source_layout == target_layout:
+            return visible
+        if source_layout == LANG_ENGLISH and target_layout in (LANG_UKRAINIAN, LANG_RUSSIAN):
+            target_text = self._separator_text(sep_vk, sep_shifted, target_layout)
+            if target_text:
+                return target_text
+        return visible
 
     def _segments_text(self, segments: list[PhraseSegment]) -> str:
         return "".join(value if kind == "text" else self._separator_text(
@@ -746,13 +794,20 @@ class CorrectionWorker:
                 raise _StaleReplacement("No observed caret position")
             if context.start < strip_len or context.text[context.start - strip_len:context.start] != expected:
                 raise _StaleReplacement("Visible suffix differs from observed input")
+            start = context.start - strip_len
             if task.require_boundary:
                 # A transiently unreadable hook-time snapshot must not disable
                 # all corrections. Confirm the complete word/run here instead.
-                start = context.start - strip_len
                 left = context.text[start - 1:start] if start else ""
                 right = context.text[context.start:context.start + 1]
                 if any(ch.isalnum() or ch in "'’_" for ch in left + right):
+                    raise _StaleReplacement("Observed range is part of an existing word")
+            elif not task.is_manual and start > 0:
+                # A caret-known range still has to start at a word boundary:
+                # untracked text left by a hook reset, a click or a dead hook
+                # window must not be deleted together with the observed word.
+                left = context.text[start - 1]
+                if left.isalnum() or left in "'’_":
                     raise _StaleReplacement("Observed range is part of an existing word")
             if self.get_seq() != task.seq or task.generation != self._context_generation:
                 raise _StaleReplacement("Input changed before commit")
@@ -1057,6 +1112,10 @@ class CorrectionWorker:
                         task.sep_shifted,
                         "",
                         task.sep_text,
+                        self._sep_payload_text(
+                            task.sep_vk, task.sep_shifted,
+                            task.layout, target_layout,
+                        ),
                     )
                 )
                 return True
@@ -1090,6 +1149,9 @@ class CorrectionWorker:
                         task.sep_shifted,
                         self._scans_to_layout(task.scans, task.layout),
                         task.sep_text,
+                        self._sep_payload_text(
+                            task.sep_vk, task.sep_shifted, source_layout, target_layout
+                        ),
                     )
                 )
                 # Bound both retained text and eventual backspace range.
@@ -1140,6 +1202,9 @@ class CorrectionWorker:
                 task.sep_shifted,
                 self._scans_to_layout(task.scans, task.layout),
                 task.sep_text,
+                self._sep_payload_text(
+                    task.sep_vk, task.sep_shifted, task.layout, target_layout
+                ),
             )
         )
         return True
@@ -1190,6 +1255,7 @@ class CorrectionWorker:
             sep_vk,
             sep_shifted,
             sep_text,
+            payload_sep_text,
         ) = info
         from .conversion import scans_to_eng, scans_to_ukr
 
@@ -1202,7 +1268,7 @@ class CorrectionWorker:
         else:
             orig_text = scans_to_eng(orig_scans)
 
-        suffix = converted + sep_text
+        suffix = converted + payload_sep_text
         self._commit_replace(
             len(suffix),
             orig_text,

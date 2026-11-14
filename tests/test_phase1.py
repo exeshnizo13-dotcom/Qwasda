@@ -1299,7 +1299,7 @@ def test_first_word_is_corrected_without_prior_phrase_context(monkeypatch):
             CorrectionTask(word_scans, LANG_ENGLISH, 0x20, False, seq=1)
         )
 
-        replace.assert_called_once_with(6, "якась", LANG_UKRAINIAN, 0x20, False)
+        replace.assert_called_once_with(6, "якась", LANG_UKRAINIAN, 0x20, False, " ")
     finally:
         worker.shutdown()
 
@@ -1340,7 +1340,7 @@ def test_manual_switch_undoes_autocorrect_before_converting_phrase(monkeypatch):
     )
     try:
         worker._autocorrect_undo_available = True
-        worker._last_autocorrect = ([(30, False)], 0x0409, 0x0422, "ф", 0x20, False, " ")
+        worker._last_autocorrect = ([(30, False)], 0x0409, 0x0422, "ф", 0x20, False, " ", " ")
         undo = MagicMock()
         monkeypatch.setattr(worker, "_undo_autocorrect", undo)
         monkeypatch.setattr(worker, "_replace_phrase", MagicMock())
@@ -1457,30 +1457,33 @@ def test_pending_correction_keeps_short_middle_word_and_target_layout(monkeypatc
     try:
         worker._input_seq = 2
         worker._do_auto(
-            CorrectionTask(scans("ntgth"), LANG_ENGLISH, 0x20, False, seq=1)
+            CorrectionTask(scans("ntgth"), LANG_ENGLISH, 0x20, False, seq=1, sep_text=" ")
         )
         worker._input_seq = 3
-        worker._do_auto(CorrectionTask(scans("ws"), LANG_ENGLISH, 0xBC, False, seq=2))
+        worker._do_auto(
+            CorrectionTask(scans("ws"), LANG_ENGLISH, 0xBC, False, seq=2, sep_text=",")
+        )
 
         assert worker._pending_corrections == [
-            (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, "ntgth", ""),
-            (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, "ws", ""),
+            (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, "ntgth", " ", " "),
+            (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, "ws", ",", ","),
         ]
 
         worker._do_auto(
-            CorrectionTask(scans("next"), LANG_ENGLISH, 0x20, False, seq=3)
+            CorrectionTask(scans("next"), LANG_ENGLISH, 0x20, False, seq=3, sep_text=" ")
         )
 
         batch.assert_called_once_with(
             [
-                (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, "ntgth", ""),
-                (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, "ws", ""),
+                (5, "\u0442\u0435\u043f\u0435\u0440", LANG_UKRAINIAN, 0x20, False, "ntgth", " ", " "),
+                (2, "\u0446\u0456", LANG_UKRAINIAN, 0xBC, False, "ws", ",", ","),
             ],
             4,
             "\u0442\u0443\u0447\u0435",
             LANG_UKRAINIAN,
             0x20,
             False,
+            " ",
         )
     finally:
         worker.shutdown()
@@ -1538,7 +1541,7 @@ def test_empty_space_flushes_pending_word_terminated_by_punctuation(monkeypatch)
             CorrectionTask(word_scans, LANG_ENGLISH, 0xBF, True, seq=1)
         )
         assert worker._pending_corrections == [
-            (9, "Здається", LANG_UKRAINIAN, 0xBF, True, "", "")
+            (9, "Здається", LANG_UKRAINIAN, 0xBF, True, "", "", ",")
         ]
 
         worker._do_auto(
@@ -1546,12 +1549,13 @@ def test_empty_space_flushes_pending_word_terminated_by_punctuation(monkeypatch)
         )
 
         batch.assert_called_once_with(
-            [(9, "Здається", LANG_UKRAINIAN, 0xBF, True, "", "")],
+            [(9, "Здається", LANG_UKRAINIAN, 0xBF, True, "", "", ",")],
             0,
             "",
             LANG_UKRAINIAN,
             0x20,
             False,
+            "",
         )
         assert worker._pending_corrections == []
         sleeper.assert_called_once_with(0.03)
@@ -1603,15 +1607,16 @@ def test_later_layout_context_converts_ambiguous_phrase_prefix(monkeypatch):
 
         batch.assert_called_once_with(
             [
-                (2, "ну", LANG_UKRAINIAN, 0xBF, True, "ye", ""),
-                (0, "", LANG_UKRAINIAN, 0x20, False, "", ""),
-                (5, "якись", LANG_UKRAINIAN, 0x20, False, "zrbcm", ""),
+                (2, "ну", LANG_UKRAINIAN, 0xBF, True, "ye", "", ","),
+                (0, "", LANG_UKRAINIAN, 0x20, False, "", "", " "),
+                (5, "якись", LANG_UKRAINIAN, 0x20, False, "zrbcm", "", " "),
             ],
             3,
             "час",
             LANG_UKRAINIAN,
             0x20,
             False,
+            "",
         )
         assert worker._deferred_prefix == []
     finally:
@@ -1718,7 +1723,7 @@ def test_late_english_name_does_not_rewrite_valid_ukrainian_sentence(monkeypatch
 
         replace_batch.assert_not_called()
         replace_single.assert_called_once_with(
-            len("clanfolk") + 1, "clanfolk", 0x0409, 0x20, False
+            len("clanfolk") + 1, "clanfolk", 0x0409, 0x20, False, " "
         )
         assert worker._deferred_prefix == []
     finally:
@@ -2402,6 +2407,7 @@ def test_pending_batch_keeps_layout_specific_separator(monkeypatch):
                 True,
                 "ntgth",
                 ",",
+                ",",
             )
         ]
 
@@ -2413,6 +2419,7 @@ def test_pending_batch_keeps_layout_specific_separator(monkeypatch):
             LANG_UKRAINIAN,
             (0x20, False),
             source="ntgth,",
+            sep_text=" ",
         )
     finally:
         worker.shutdown()
@@ -3242,3 +3249,142 @@ def test_pending_passthrough_prefers_punctuation_over_unknown_full_word(real_dic
         )
     finally:
         worker.shutdown()
+
+
+# =============================================================================
+# M9 regression coverage for the live Windows E2E defects
+# =============================================================================
+
+
+def test_en_word_with_slash_key_corrects_to_target_punctuation(editor, real_dictionary):
+    """E2E defect 2: ``ghbdsn`` + the ``/`` key + Space must give ``привіт. ``.
+
+    The ``/`` key (scan 0x35) is a Ukrainian punctuation position.  The word
+    was typed in the English layout, so the visible separator is ``/``, but
+    after the EN→UK correction the intended reading is the target layout's
+    ``.``  (SCN-04 keeps the symmetric UK→EN reading unchanged.)
+    """
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("ghbdsn")
+    ed.key(0xBF, scan=0x35)
+    ed.insert("/")
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442. "
+
+
+def test_en_word_with_period_key_keeps_english_period(editor, real_dictionary):
+    """SCN-08 through the separator path: ``ghbdsn`` + ``.`` + Space.
+
+    The period key (vk 0xBE) resolves to ``.`` in both layouts, so the
+    separator stays the typed ``.``  The letter reading ``ю`` never enters
+    the picture because ``0xBE`` is absent from ``_CYRILLIC_OEM``, so the
+    target re-read finds no replacement and keeps the source reading.
+    """
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("ghbdsn")
+    ed.key(0xBE, scan=0x34)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442. "
+
+
+def test_en_word_with_semicolon_key_keeps_semicolon(editor, real_dictionary):
+    """SCN-07: ``ghbdsn`` + the ``;`` key + Space must give ``привіт; ``.
+
+    The ``;`` key sits on the Ukrainian letter ``ж``, so the correction is
+    deferred to the next boundary and the typed ``;`` must survive.
+    """
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("ghbdsn")
+    ed.key(0xBA, scan=0x27)
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442; "
+
+
+def test_undo_restores_slash_separator_after_period_correction(editor, real_dictionary):
+    """Undo after the target-punctuation re-read restores the raw typed text.
+
+    The committed payload ends with ``.`` (the UK reading), so undo must
+    strip exactly that suffix and retype the originally visible ``ghbdsn/``.
+    """
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("ghbdsn")
+    ed.key(0xBF, scan=0x35)
+    ed.insert("/")
+    ed.drain()
+    assert ed.text == "\u043f\u0440\u0438\u0432\u0456\u0442."
+
+    ed.double_ctrl()
+    ed.drain()
+    assert ed.text == "ghbdsn/"
+
+    ed.key(0x20)
+    ed.drain()
+    assert ed.text == "ghbdsn/ "
+
+
+def test_commit_declines_when_range_starts_inside_existing_word(editor, real_dictionary):
+    """E2E defect 1: an untracked left prefix must not be deleted.
+
+    A hook liveness rearm clears the hook buffers mid-flow while the editor
+    keeps the already-typed ``ghb``.  The re-typed word's commit range then
+    starts inside the existing word.  Caret and suffix validation alone used
+    to pass and the prefix was deleted together with the word
+    (``ghbпривіт ``); the left boundary check must decline instead.
+    """
+    from qwasda.conversion import SCAN_ENG
+    from qwasda.hooks import CorrectionTask
+    from qwasda.win32 import LANG_ENGLISH
+
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("ghb")
+    # A hook blind window / rearm: the app keeps ``ghb`` while the hook
+    # forgets the partial word and starts a fresh buffer.
+    ed.hook.clear_typed_scans()
+    ed.caret = len(ed.text)
+    ed.type("ghbdsn")
+    ed.key(0x20)
+    assert ed.text == "ghbghbdsn "
+
+    # The task the hook would have enqueued once the boundary guard let it
+    # through (the same caret-known, boundary-free commit state as the live
+    # E2E defect).
+    scan_of = {ch: vk for vk, ch in SCAN_ENG.items()}
+    scans = [(scan_of[ch], False) for ch in "ghbdsn"]
+    task = CorrectionTask(
+        scans=scans,
+        layout=LANG_ENGLISH,
+        sep_vk=0x20,
+        sep_shifted=False,
+        seq=ed.worker.get_seq(),
+        history="ghbdsn ",
+        context=ed.context(True),
+        caret=len(ed.text),
+        sep_text=" ",
+    )
+    with pytest.raises(ed.hooks._StaleReplacement):
+        ed.worker._do_auto(task)
+    assert ed.text == "ghbghbdsn "
+    assert ed.replacements == []
+
+
+def test_commit_still_corrects_after_clean_separator(editor, real_dictionary):
+    """The left boundary check must not block corrections after a separator."""
+    ed = editor()
+    ed.worker.dict_loader = real_dictionary
+    ed.type("size ")
+    ed.type("ghbdsn")
+    ed.key(0x20)
+    ed.drain()
+
+    assert ed.text == "size \u043f\u0440\u0438\u0432\u0456\u0442 "
