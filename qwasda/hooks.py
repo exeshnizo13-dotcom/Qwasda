@@ -307,6 +307,20 @@ _CYRILLIC_OEM = {0xBF: "."}
 _CYRILLIC_SHIFTED_OEM = {0xBF: ","}
 _CYRILLIC_SHIFTED_DIGITS = {0x34: ";", 0x36: ":", 0x37: "?"}
 
+# Chromium and Electron editors publish typed text through UI Automation a
+# few hundred milliseconds after the key reaches the field, and reads taken
+# while the field is republishing fail inside the provider.  A correction
+# task is queued on the separator's key-down, so its first snapshot can still
+# miss the separator even though the editor is healthy.  Wait briefly
+# (read-only) for the text to catch up instead of dropping the word.
+_LAG_READ_ATTEMPTS = 25
+_LAG_READ_DELAY = 0.02
+
+# A second boundary key (``))``) can reach an Electron/Chromium field before
+# the worker reads its text, leaving the caret past the range a task owns.
+# Only a short run of punctuation is accepted there and re-typed verbatim.
+_BOUNDARY_TAIL_LIMIT = 3
+
 
 @dataclass
 class _CommitRequest:
@@ -564,7 +578,7 @@ class CorrectionWorker:
                 return
 
             # Race check: did user type more?
-            if self._input_seq != task.seq:
+            if self._input_seq != task.seq and not self._boundary_still_owned(task):
                 if converted is not None and target is not None:
                     self._pending_corrections.append(
                         (
@@ -676,7 +690,7 @@ class CorrectionWorker:
                     if self.statistics:
                         self.statistics.record_layout_switch()
                         self.statistics.record_autocorrection()
-            except _UnreadableReplacement:
+            except _UnreadableReplacement as error:
                 # UIA can temporarily fail in an Electron input field. Keep
                 # the contiguous run for the next boundary, where a fresh
                 # snapshot must validate the entire suffix before replacing.
@@ -705,7 +719,20 @@ class CorrectionWorker:
                     ]
                     if len(self._pending_corrections) > 64:
                         self._pending_corrections.clear()
-                self._logger.info("Correction deferred: editor text is temporarily unavailable")
+                self._logger.info(
+                    "Correction deferred: %s",
+                    error,
+                    extra={
+                        "input_seq": self._input_seq,
+                        "task_seq": task.seq,
+                        "task_generation": task.generation,
+                        "require_boundary": task.require_boundary,
+                        "scan_count": len(task.scans),
+                        "layout": task.layout,
+                        "manual": task.is_manual,
+                        "pending": len(self._pending_corrections),
+                    },
+                )
             self._correcting = False
 
     def _replace_single(
@@ -800,6 +827,112 @@ class CorrectionWorker:
             *(value if isinstance(value, tuple) else (value, False)))
             for kind, value in segments)
 
+    @staticmethod
+    def _snapshot_lags_behind(context: InputContext | None, expected: str) -> bool:
+        """Whether the editor still shows only a prefix of the expected run.
+
+        Accessibility providers publish text in batches, so a snapshot taken
+        right after the boundary key can end before the separator.  Such a
+        snapshot is not stale: the range is complete in the editor, but the
+        provider has not exposed its tail yet.  Only a visible prefix that
+        starts at a word boundary qualifies; a complete or different range
+        must go through the normal freshness checks.
+        """
+        if (context is None or context.text is None
+                or context.start is None or context.start != context.end):
+            return False
+        visible = context.text[:context.start]
+        if visible.endswith(expected):
+            return False
+        for size in range(min(len(expected) - 1, len(visible)), 0, -1):
+            if visible[-size:] != expected[:size]:
+                continue
+            before = visible[-size - 1] if len(visible) > size else ""
+            if not before or not (before.isalnum() or before in "'’_"):
+                return True
+        return False
+
+    @staticmethod
+    def _provider_lags_behind(
+        context: InputContext | None, expected: str, baseline: InputContext
+    ) -> bool:
+        """Whether the same focused editor still hides the typed boundary.
+
+        Chromium and Electron republish the field while the text changes: a
+        read taken during that window fails inside the provider and yields no
+        text at all, and a read taken right after it may still end before the
+        separator.  Both are transient and must not discard the run.  A
+        different focus identity is not a lag, so the normal freshness checks
+        still see it.
+        """
+        if context is None or context.identity != baseline.identity:
+            return False
+        if context.text is None:
+            return True
+        return CorrectionWorker._snapshot_lags_behind(context, expected)
+
+    @staticmethod
+    def _boundary_tail(
+        context: InputContext | None,
+        expected: str,
+        strip_len: int,
+        task: CorrectionTask,
+    ) -> str:
+        """Characters the user typed after this task's boundary, if any.
+
+        A repeated boundary key can reach the field before the worker reads
+        it, so the caret already sits past the range this task owns.  The
+        visible run then ends with the expected suffix followed by typed
+        punctuation.  Covering and re-typing that punctuation verbatim keeps
+        the user's text intact; word characters are never accepted, so a
+        partially typed next word is left untouched, and line breaks or tabs
+        stay out because a character cannot replace their key action.
+        """
+        if not task.require_boundary or task.caret is not None:
+            return ""
+        if context is None or context.text is None or context.start is None:
+            return ""
+        if context.start != context.end or context.start < strip_len:
+            return ""
+        visible = context.text[:context.start]
+        if visible.endswith(expected):
+            return ""
+        for size in range(1, _BOUNDARY_TAIL_LIMIT + 1):
+            start = context.start - strip_len - size
+            if start < 0:
+                break
+            if visible[start:start + strip_len] != expected:
+                continue
+            tail = visible[start + strip_len:context.start]
+            if len(tail) == size and all(
+                ch.isprintable() and not ch.isalnum() and ch not in "'’_" for ch in tail
+            ):
+                return tail
+            return ""
+        return ""
+
+    def _boundary_still_owned(self, task: CorrectionTask) -> bool:
+        """Whether a raced boundary task still owns an intact visible range.
+
+        Fast typing can add punctuation after the boundary before the worker
+        reads the text, which bumps the input sequence.  Such a task may keep
+        the normal path because the read confirms its range; every other
+        raced task keeps the older pending-batch behaviour.
+        """
+        if (not task.require_boundary or task.caret is not None
+                or self._pending_corrections or task.context is None):
+            return False
+        strip_len = len(task.scans) + (1 if task.sep_vk else 0)
+        if strip_len <= 0:
+            return False
+        expected = task.history[-strip_len:]
+        if len(expected) != strip_len:
+            return False
+        context = get_input_context(True)
+        if context is None or context.identity != task.context.identity:
+            return False
+        return bool(self._boundary_tail(context, expected, strip_len, task))
+
     def _commit_replace(
         self,
         strip_len: int,
@@ -846,13 +979,35 @@ class CorrectionWorker:
                 left = context.text[start - 1]
                 if left.isalnum() or left in "'’_":
                     raise _StaleReplacement("Observed range is part of an existing word")
-            if self.get_seq() != task.seq or task.generation != self._context_generation:
+            if task.generation != self._context_generation:
+                raise _StaleReplacement("Input changed before commit")
+            if self.get_seq() != task.seq and not tail:
+                # Punctuation typed after the boundary is already part of the
+                # confirmed range; any other new input keeps this task stale.
                 raise _StaleReplacement("Input changed before commit")
 
         # UIA providers may require the hook/message thread to pump messages.
         # Never wait for COM/provider replies on that thread (or in its LL
         # callback). Read and validate on the worker before scheduling input.
         context = get_input_context(True)
+        if task.require_boundary and separator[0] and task.context is not None:
+            for _ in range(_LAG_READ_ATTEMPTS):
+                if not self._provider_lags_behind(context, expected, task.context):
+                    break
+                time.sleep(_LAG_READ_DELAY)
+                context = get_input_context(True)
+            if self._provider_lags_behind(context, expected, task.context):
+                # The provider still hides the separator. Keep the contiguous
+                # run for the next boundary, which must validate the whole
+                # suffix again before any replacement is injected.
+                raise _UnreadableReplacement(
+                    "Editor text has not caught up with the typed separator")
+        tail = self._boundary_tail(context, expected, strip_len, task)
+        if tail:
+            # The user pressed the boundary again before this snapshot. Cover
+            # those characters too and re-type them verbatim after the payload.
+            strip_len += len(tail)
+            expected += tail
         validate(context)
 
         def current_context() -> InputContext | None:
@@ -863,7 +1018,9 @@ class CorrectionWorker:
                 validate(current)
                 if (context.text, context.start, context.end) != (current.text, current.start, current.end):
                     raise _StaleReplacement("Editor changed before commit")
-            if self.get_seq() != task.seq or task.generation != self._context_generation:
+            if task.generation != self._context_generation:
+                raise _StaleReplacement("Input changed before commit")
+            if self.get_seq() != task.seq and not tail:
                 raise _StaleReplacement("Input changed before commit")
             return current
 
@@ -886,6 +1043,8 @@ class CorrectionWorker:
             if resolved_sep is None:
                 resolved_sep = task.sep_text or self._separator_text(vk, shifted)
             payload = text if final_key[0] else text + resolved_sep
+            if tail:
+                payload += tail
             try:
                 send_replacement(strip_len, payload, final_key)
             except Exception:

@@ -671,6 +671,232 @@ def test_editor_hook_snapshot_lag_does_not_disable_auto(editor, monkeypatch):
     assert ed.text == "привіт "
 
 
+def test_editor_accessibility_lag_waits_for_separator(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"оо", "привіт"}
+
+    def lagging(read_text=False, **kwargs):
+        # Chromium exposes no native text; its UIA text misses the separator.
+        if not kwargs.get("allow_accessibility", True):
+            return InputContext(1, 2)
+        if read_text and lagging.reads:
+            lagging.reads -= 1
+            return InputContext(1, 2, ed.text[:-1], ed.caret - 1, ed.caret - 1)
+        return ed.context(read_text)
+
+    lagging.reads = 2
+    monkeypatch.setattr(ed.hooks, "get_input_context", lagging)
+    ed.type("jj ")
+    ed.drain()
+    assert ed.text == "оо "
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_accessibility_lag_waits_for_punctuation(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"оо"}
+
+    def punctuation(vk):
+        if vk == 0xBF:  # '/' key, Shift+7 on the English layout
+            ed.insert("?")
+            return True
+        return False
+
+    def lagging(read_text=False, **kwargs):
+        if not kwargs.get("allow_accessibility", True):
+            return InputContext(1, 2)
+        if read_text and lagging.reads:
+            lagging.reads -= 1
+            return InputContext(1, 2, ed.text[:-1], ed.caret - 1, ed.caret - 1)
+        return ed.context(read_text)
+
+    ed.key_effect = punctuation
+    lagging.reads = 1
+    monkeypatch.setattr(ed.hooks, "get_input_context", lagging)
+    ed.type("jj")
+    ed.key(0xBF, 0x35, shifted=True)
+    ed.drain()
+    assert ed.text == "оо,"
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_accessibility_unreadable_reads_wait_for_text(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"оо", "привіт"}
+
+    def republishing(read_text=False, **kwargs):
+        # Discord/Chromium fail inside the provider while republishing the
+        # field: the same focused editor reports no text at all.
+        if not kwargs.get("allow_accessibility", True):
+            return InputContext(1, 2)
+        if read_text and republishing.reads:
+            republishing.reads -= 1
+            return InputContext(1, 2)
+        return ed.context(read_text)
+
+    republishing.reads = 3
+    monkeypatch.setattr(ed.hooks, "get_input_context", republishing)
+    ed.type("jj ")
+    ed.drain()
+    assert ed.text == "оо "
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_accessibility_unreadable_reads_wait_for_punctuation(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"оо"}
+
+    def punctuation(vk):
+        if vk == 0xBF:  # '/' key, Shift+7 on the English layout
+            ed.insert("?")
+            return True
+        return False
+
+    def republishing(read_text=False, **kwargs):
+        if not kwargs.get("allow_accessibility", True):
+            return InputContext(1, 2)
+        if read_text and republishing.reads:
+            republishing.reads -= 1
+            return InputContext(1, 2)
+        return ed.context(read_text)
+
+    ed.key_effect = punctuation
+    republishing.reads = 2
+    monkeypatch.setattr(ed.hooks, "get_input_context", republishing)
+    ed.type("jj")
+    ed.key(0xBF, 0x35, shifted=True)
+    ed.drain()
+    assert ed.text == "оо,"
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_accessibility_unreadable_other_editor_is_not_waited(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"оо"}
+
+    def other_focus(read_text=False, **kwargs):
+        # A different window never becomes the observed range by waiting.
+        if not kwargs.get("allow_accessibility", True):
+            return InputContext(1, 2)
+        return InputContext(7, 8)
+
+    monkeypatch.setattr(ed.hooks, "get_input_context", other_focus)
+    ed.type("jj ")
+    ed.drain()
+    assert ed.text == "jj "
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_accessibility_second_boundary_before_read(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"спогади"}
+
+    def punctuation(vk):
+        if vk == 0x30:  # '0' key, Shift+0 on the English layout
+            ed.insert(")")
+            return True
+        return False
+
+    def browser(read_text=False, **kwargs):
+        # Chromium exposes no native text, so the caret is never observed.
+        if not kwargs.get("allow_accessibility", True):
+            return InputContext(1, 2)
+        return ed.context(read_text)
+
+    ed.key_effect = punctuation
+    monkeypatch.setattr(ed.hooks, "get_input_context", browser)
+    ed.type("cgjuflb")
+    ed.key(0x30, 0x0B, shifted=True)
+    ed.key(0x30, 0x0B, shifted=True)
+    ed.drain()
+    assert ed.text == "спогади))"
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_accessibility_second_boundary_keeps_word_characters(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"спогади"}
+
+    def punctuation(vk):
+        if vk == 0x30:
+            ed.insert(")")
+            return True
+        return False
+
+    def browser(read_text=False, **kwargs):
+        if not kwargs.get("allow_accessibility", True):
+            return InputContext(1, 2)
+        return ed.context(read_text)
+
+    ed.key_effect = punctuation
+    monkeypatch.setattr(ed.hooks, "get_input_context", browser)
+    ed.type("cgjuflb")
+    ed.key(0x30, 0x0B, shifted=True)
+    # The next word is already being typed: never rewrite across it.
+    ed.insert("x")
+    ed.drain()
+    assert ed.text == "cgjuflb)x"
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_accessibility_lag_defers_run_until_next_boundary(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"оо", "привіт"}
+    lagging = {"on": True}
+
+    def lagging_context(read_text=False, **kwargs):
+        if not kwargs.get("allow_accessibility", True):
+            return InputContext(1, 2)
+        if read_text and lagging["on"]:
+            return InputContext(1, 2, ed.text[:-1], ed.caret - 1, ed.caret - 1)
+        return ed.context(read_text)
+
+    monkeypatch.setattr(ed.hooks, "get_input_context", lagging_context)
+    ed.type("jj ")
+    ed.drain()
+    assert ed.text == "jj "
+    assert ed.worker._pending_corrections
+    lagging["on"] = False
+    ed.type("ghbdsn ")
+    ed.drain()
+    assert ed.text == "оо привіт "
+    assert ed.worker._pending_corrections == []
+
+
+def test_editor_accessibility_lag_does_not_mask_changed_text(editor, monkeypatch):
+    from qwasda.win32 import InputContext
+
+    ed = editor()
+    ed.worker.dict_loader.contains_uk = lambda word: word in {"оо"}
+
+    def other_text(read_text=False, **kwargs):
+        if not kwargs.get("allow_accessibility", True):
+            return InputContext(1, 2)
+        return InputContext(1, 2, "xx ", 3, 3)
+
+    monkeypatch.setattr(ed.hooks, "get_input_context", other_text)
+    ed.type("jj ")
+    ed.drain()
+    assert ed.text == "jj "
+    assert ed.worker._pending_corrections == []
+
+
 def test_editor_deferred_context_still_rejects_fragment(editor, monkeypatch):
     from qwasda.win32 import InputContext
     ed = editor("prefix")
