@@ -25,3 +25,12 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Build artifacts and packaged releases
+build[_-]*/
+dist[_-]*/
+artifacts/
+Qwasda-*-x64/
+*.zip
+*.spec
+!Qwasda.spec
